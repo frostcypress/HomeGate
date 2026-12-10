@@ -42,11 +42,11 @@ def legacy(page, data, rendered_files=None):
         text = text.replace('<%+homegate/common%>', (APP / 'lua/luasrc/view/homegate/common.htm').read_text(encoding='utf-8'))
     return lua.execute(lua_template(text))
 
-data = dict(status={'service':{'running':True}},main={'enabled':'1','access_enabled':'1','access_region':'','access_allow':''}, packages={'product':'1.3.0-11','core':'1.3.0-11','luci':'1.3.0-11','i18n':'1.3.0-11','arch':'fixture_arch'},
+data = dict(status={'service':{'running':True}},main={'enabled':'1','access_enabled':'1','access_region':'','access_allow':''}, packages={'product':'1.3.0-11','core':'1.3.0-11','luci':'1.3.0-11','i18n':'1.3.0-11','arch':'fixture_arch','version_state':'matched'},
             services=[], hosts=[], dns_accounts=[], certificates=[], access_regions=[{"key":"CN","label":"China / Mainland","updated":""}], retired_access_region=False, dns_provider_catalog=[], acme_ca_catalog=[],
             wol_interfaces=[{'name':'br-lan','kind':'bridge'},{'name':'eth0','kind':'ethernet'}], wol_clients=[], wol_selected_interface='br-lan',
             public_count=0, wol_count=0, notice='', error_message='', token='rpc', default_renew_days='5', resume_account='',resume_public='')
-fixtures = [data, {**data,'status':{},'packages':{'core':'1.3.0-11','luci':'1.3.0-10','i18n':'1.3.0-11'},'default_renew_days':'45','notice':'<img onerror=alert(1)> & "\'','hosts':[{'id':'host_a','name':'','mac':'AA:BB:CC:DD:EE:FF'}],
+fixtures = [data, {**data,'status':{},'packages':{'core':'1.3.0-11','luci':'1.3.0-10','i18n':'1.3.0-11','version_state':'mixed'},'package_upgrade':{'state':'recovery','target':'1.3.0-r330'},'default_renew_days':'45','notice':'<img onerror=alert(1)> & "\'','hosts':[{'id':'host_a','name':'','mac':'AA:BB:CC:DD:EE:FF'}],
                   'wol_clients':[{'mac':'AA:BB:CC:DD:EE:FF','name':'Saved host','label':'Saved host & TV'},
                                  {'mac':'02:11:22:33:44:55','name':'New host','label':'New host'}],
                   'retired_access_region':True,'update_check_enabled':True,
@@ -73,6 +73,14 @@ with tempfile.TemporaryDirectory() as temp:
             if name == 'maintenance':
                 assert 'Version Management' not in native and 'packages.core' not in native
                 assert 'hg-zerossl-eab-modal' not in native
+                assert 'id="hg-package-versions"' in native
+                if fixture.get('package_upgrade'):
+                    assert 'id="hg-package-version-mixed"' in native
+                    assert 'id="hg-package-recovery"' in native
+                    assert 'Target version 1.3.0-r330' in native
+                else:
+                    assert 'id="hg-package-version-mixed"' not in native
+                    assert 'id="hg-package-recovery"' not in native
             if name == 'public':
                 options=re.findall(r'<option value="([^"<>]*)"[^>]*>(.*?)</option>',native[native.index('id="hg-public-access-scope"'):native.index('</select>',native.index('id="hg-public-access-scope"'))],re.S)
                 assert [v for v,_ in options] == ['', '__manual__', 'CN'], options

@@ -98,6 +98,8 @@ def compile_view(path):
         code.append("const hg_dialog_only = data.hg_dialog_only === true;")
     if path.stem == 'overview':
         code.append("const update_check_enabled = data.update_check_enabled === true;")
+    if path.stem == 'maintenance':
+        code.append("const package_upgrade = data.package_upgrade;")
     if path.stem == 'public':
         code.append("const zerossl_eab_key_id = data.zerossl_eab_key_id || ''; const public_master_enabled = data.public_master_enabled;")
     if path.stem in ('public', 'wol'):

@@ -22,6 +22,7 @@ const plugin_update_url = data.plugin_update_url || '';
 let access_scope = get(main,'access_enabled') === '1' ? (get(main,'access_region') || '__manual__') : '';
 let html = '';
 
+const package_upgrade = data.package_upgrade;
 html += "\n";
 html += shared.render(data);
 html += "\n<div class=\"hg-wrap\">\n";

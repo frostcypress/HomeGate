@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 import urllib.request
 from project import ROOT, identity, selected_sdk_series, verify_generated
-from production_runtime import stage_sdk
+from production_runtime import COMPONENT_PACKAGES, stage_sdk
 from native_transition import build_offline_bundle, write_offline_archive
 from online_release import PUBLIC_KEY_PATH, describe_bundle, public_key
 
@@ -137,7 +137,7 @@ def build(target_file, frontend, fmt, *, candidate=False, cache=None, update_pub
         if candidate:
             configure_candidate_feeds(work, sdk, feeds, cache)
         names = (item['slug'] + '-core', 'luci-app-' + item['slug'], 'luci-i18n-' + item['slug'] + '-zh-cn')
-        components = ('homegate-nginx', 'homegate-wol')
+        components = tuple(COMPONENT_PACKAGES)
         packages = (*components, 'homegate-native-candidate')
         selected = (*names, *components)
         if candidate:

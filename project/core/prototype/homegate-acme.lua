@@ -10,7 +10,8 @@ local function read(path,max)local f=io.open(path,'rb');if not f then fail() end
 local function write(path,body)local f=io.open(path,'wb');if not f or not f:write(body) or not f:close() then fail() end end
 local function parse(raw)local v=json.parse(raw);if type(v)~='table' then fail() end;return v end
 local jobs='/etc/homegate/acme/jobs'
-if mode=='eab-status' or mode=='eab-check' or mode=='eab-save' or mode=='eab-read' or mode=='eab-reset' then
+if mode=='eab-status' or mode=='eab-check' or mode=='eab-save' or mode=='eab-read' or mode=='eab-profile' or
+   mode=='eab-reset' or mode=='account-import-reset-check' then
  local fs=require('nixio.fs');local nx=require('nixio');require('nixio.util')
  local parent='/etc/homegate/acme'
  local path=parent..'/zerossl-eab.json'
@@ -30,6 +31,20 @@ if mode=='eab-status' or mode=='eab-check' or mode=='eab-save' or mode=='eab-rea
   local d=json.parse(read(path,2048))
   return valid(d) and (d.profile==nil or hex(d.profile,32)) and d or nil
  end
+ local function check_pending_import()
+  local imports=parent..'/account-imports'
+  if not fs.lstat(parent) then return end
+  if not private_dir(parent) then fail() end
+  if not fs.lstat(imports) then return end
+  if not private_dir(imports) then fail() end
+  for name in assert(fs.dir(imports)) do
+   if name~='.' and name~='..' and name~='retired' then fail() end
+  end
+ end
+ if mode=='account-import-reset-check' then
+  if job then fail() end
+  check_pending_import();return
+ end
  if mode=='eab-status' then
   local d=credentials();if job or not d then fail() end
   io.write(d.kid,'\n');return
@@ -41,6 +56,7 @@ if mode=='eab-status' or mode=='eab-check' or mode=='eab-save' or mode=='eab-rea
   if not fs.lstat(parent) then return end
   if not private_dir(parent) then fail() end
 
+  check_pending_import()
   -- Reset runs after the service and certificate workers are quiescent.
   -- Check every path before unlinking anything, and never follow symlinks.
   local removals={}
@@ -78,6 +94,10 @@ if mode=='eab-status' or mode=='eab-check' or mode=='eab-save' or mode=='eab-rea
   if job then fail() end
   local d=credentials();if not d then fail() end
   io.write(d.kid,' ',d.hmac,' ',d.profile or 'original','\n');return
+ end
+ if mode=='eab-profile' then
+  local d=credentials();if job or not d then fail() end
+  io.write(d.profile or 'original');return
  end
  if job then fail() end
  local raw=io.stdin:read(2049) or '';local d=#raw<=2048 and json.parse(raw)

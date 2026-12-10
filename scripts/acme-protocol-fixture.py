@@ -4,7 +4,7 @@
 Runs only inside the existing unprivileged native LuCI namespace. It verifies
 real account signatures and signs the client's real CSR with a private CA.
 """
-import base64,hashlib,hmac,json,re,subprocess,sys,time
+import base64,fcntl,hashlib,hmac,json,re,subprocess,sys,time
 from pathlib import Path
 from urllib.parse import urlsplit,parse_qs
 
@@ -19,24 +19,50 @@ def derint(v):
     if v[0]&128:v=b'\0'+v
     return b'\x02'+bytes([len(v)])+v
 def save():DB.write_text(json.dumps(db))
-def output(body,status=200,location=None,pem=False,retry_after=None):
+def output(body,status=200,location=None,pem=False,retry_after=None,duplicate_location=False,replay_nonce=None):
     if ca:
-        db['nonce']+=1;nonce='fixture-nonce-'+str(db['nonce']);db['nonces'].append(nonce)
+        db['nonce']+=1;nonce=b64(str(db['nonce']).encode()+b'/account-proof') if lookup else 'fixture-nonce-'+str(db['nonce'])
+        db['nonces'].append(nonce)
+        if replay_nonce is not None:nonce=replay_nonce
         headers='HTTP/1.1 '+str(status)+' OK\r\nReplay-Nonce: '+nonce+'\r\nContent-Type: '+('application/pem-certificate-chain' if pem else 'application/json')+'\r\n'
         if location:headers+='Location: '+location+'\r\n'
+        if duplicate_location:headers+='Location: '+location+'\r\n'
         if retry_after is not None:headers+='Retry-After: '+str(retry_after)+'\r\n'
-        Path(config['dump-header'][0]).write_bytes((headers+'\r\n').encode())
+        if lookup:
+            sys.stdout.write(headers+'\r\n')
+        else:
+            Path(config['dump-header'][0]).write_bytes((headers+'\r\n').encode())
         save()
         if method!='HEAD':sys.stdout.write(body if isinstance(body,str) else json.dumps(body,separators=(',',':')))
+        if lookup:sys.stdout.write('\nHGHTTP:'+str(status)+'\n')
     else:
         save();print(json.dumps(body,separators=(',',':')));print('HGHTTP:'+str(status))
     sys.exit(0)
 
-raw=Path(sys.argv[sys.argv.index('--config')+1]).read_text();config={}
-for line in raw.splitlines():
-    m=re.match(r'([a-z-]+)\s*=\s*(.*)$',line)
-    if m:
-        v=m[2];config.setdefault(m[1],[]).append(json.loads(v) if v.startswith('"') else v)
+lookup=(ROOT/'acme-account-proof').exists() and '--config' not in sys.argv
+config={}
+if lookup:
+    def option(name):return sys.argv[sys.argv.index(name)+1]
+    assert sys.argv[1]=='--disable' and '--location' not in sys.argv and '--insecure' not in sys.argv
+    assert option('--proxy')=='' and option('--noproxy')=='*' and option('--proto')=='=https'
+    assert option('--cacert')=='/etc/ssl/certs/ca-certificates.crt'
+    assert option('--dump-header')=='-' and option('--max-filesize')=='16384'
+    assert 0<float(option('--connect-timeout'))<=3 and 0<float(option('--max-time'))<=8
+    if '--data-binary' in sys.argv:
+        assert option('--data-binary')=='@-' and option('--header')=='Content-Type: application/jose+json'
+        config['request']=['POST']
+    elif '--head' in sys.argv:
+        assert option('--output')=='/dev/null'
+        config['request']=['HEAD']
+    with open('/var/run/homegate/frontend.lock','rb') as frontend, open('/etc/homegate/transactions/.supervisor.lock','rb') as supervisor:
+        fcntl.flock(frontend,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        fcntl.flock(supervisor,fcntl.LOCK_EX|fcntl.LOCK_NB)
+else:
+    raw=Path(sys.argv[sys.argv.index('--config')+1]).read_text()
+    for line in raw.splitlines():
+        m=re.match(r'([a-z-]+)\s*=\s*(.*)$',line)
+        if m:
+            v=m[2];config.setdefault(m[1],[]).append(json.loads(v) if v.startswith('"') else v)
 url=config.get('url',[None])[0] or sys.argv[sys.argv.index('--url')+1]
 method=config.get('request',['GET'])[0];parts=urlsplit(url);zero=parts.hostname=='acme.zerossl.com';ca=zero or parts.hostname in ['acme-staging-v02.api.letsencrypt.org','acme-v02.api.letsencrypt.org']
 db=json.loads(DB.read_text()) if DB.exists() else {'nonce':0,'nonces':[],'accounts':{},'orders':{},'records':[],'events':[]}
@@ -125,12 +151,18 @@ base='https://'+parts.hostname
 if parts.path=='/directory' and mode=='hold-directory':
     save();(ROOT/'acme-entered').touch();time.sleep(30)
 if parts.path in ('/directory','/v2/DV90'):
+    if lookup and mode=='lookup-transport':save();sys.exit(60)
     directory={k:base+v for k,v in {'newNonce':'/nonce','newAccount':'/account','newOrder':'/new-order','revokeCert':'/revoke','keyChange':'/key-change'}.items()}
     if zero:directory['meta']={'externalAccountRequired':True}
+    if lookup and mode=='lookup-foreign':directory['newAccount']='https://foreign.invalid/account'
+    if lookup and mode=='lookup-dot-segment':directory['newNonce']=base+'/v2/../nonce'
     output(directory)
-if method=='HEAD' and parts.path=='/nonce':output({})
+if method=='HEAD' and parts.path=='/nonce':
+    if lookup and mode=='lookup-invalid-nonce':output({},204,replay_nonce='invalid++')
+    output({},204 if lookup else 200)
 assert method=='POST',(method,url)
-jws=json.loads(Path(config['data-binary'][0][1:]).read_text());protected=json.loads(un64(jws['protected']))
+jws=json.loads(sys.stdin.buffer.read(4097) if lookup else Path(config['data-binary'][0][1:]).read_text())
+protected=json.loads(un64(jws['protected']))
 assert protected['url']==url and protected['alg']=='ES256'
 assert protected['nonce'] in db['nonces'];db['nonces'].remove(protected['nonce'])
 jwk=protected.get('jwk') or db['accounts'][protected['kid']]
@@ -143,7 +175,28 @@ run('dgst','-sha256','-verify',str(ROOT/'jws-public.pem'),'-signature',str(ROOT/
 db['verified_jws']=db.get('verified_jws',0)+1
 payload=json.loads(un64(jws['payload'])) if jws['payload'] else None
 if parts.path=='/account':
-    existing=next((name for name,key in db['accounts'].items() if name.startswith(base+'/account/') and key==jwk),None)
+    prefix=base+('/' if lookup else '/account/')
+    existing=next((name for name,key in db['accounts'].items() if name.startswith(prefix) and key==jwk),None)
+    if lookup:
+        assert set(jws)=={'protected','payload','signature'} and set(protected)=={'alg','url','nonce','jwk'}
+        assert payload=={'onlyReturnExisting':True} and payload['onlyReturnExisting'] is True
+        if mode in ('lookup-bad-nonce','lookup-repeat-nonce','lookup-stale-nonce') and (
+            db['verified_jws']==1 or mode=='lookup-repeat-nonce'
+        ):
+            output({'type':'urn:ietf:params:acme:error:badNonce'},400,
+                   replay_nonce=protected['nonce'] if mode=='lookup-stale-nonce' else None)
+        if mode=='lookup-eab':output({'type':'urn:ietf:params:acme:error:externalAccountRequired'},400)
+        if mode=='lookup-redirect':output({},307,base+'/new-order')
+        if not existing:output({'type':'urn:ietf:params:acme:error:accountDoesNotExist'},400)
+        if mode=='lookup-wait':
+            (ROOT/'lookup-entered').touch()
+            until=time.monotonic()+5
+            while not (ROOT/'lookup-resume').exists() and time.monotonic()<until:time.sleep(.01)
+            assert (ROOT/'lookup-resume').exists()
+        body={'status':'deactivated' if mode=='lookup-inactive' else 'valid','orders':base+'/orders'}
+        if mode=='lookup-duplicate-status':body='{"status":"valid","status":"deactivated"}'
+        if mode=='lookup-mismatch':existing+= '-different'
+        output(body,201 if mode=='lookup-created' else 200,existing,duplicate_location=mode=='lookup-duplicate-location')
     if existing:output({'status':'valid','orders':base+'/orders'},200,existing)
     account_count=sum(name.startswith(base+'/account/') for name in db['accounts'])
     kid=base+'/account/'+str(account_count+1)

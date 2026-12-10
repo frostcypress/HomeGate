@@ -807,14 +807,21 @@ end
 
 local function package_info()
     local core_version = package_field("homegate", "Version")
-    -- Show the exact installed build, including the maintenance release suffix.
-    local product_version = core_version
+    local luci_version = package_field("luci-app-homegate", "Version")
+    local i18n_version = package_field("luci-i18n-homegate-zh-cn", "Version")
+    local version_state = "matched"
+    if core_version == "-" or luci_version == "-" or i18n_version == "-" then
+        version_state = "incomplete"
+    elseif core_version ~= luci_version or core_version ~= i18n_version then
+        version_state = "mixed"
+    end
     local report = require("luci.jsonc").parse(sys().exec("/usr/bin/homegate version 2>/dev/null") or "") or {}
     return {
-        product = product_version,
+        product = core_version,
         core = core_version,
-        luci = package_field("luci-app-homegate", "Version"),
-        i18n = package_field("luci-i18n-homegate-zh-cn", "Version"),
+        luci = luci_version,
+        i18n = i18n_version,
+        version_state = version_state,
         arch = trim(report.system_arch or report.arch) ~= "" and trim(report.system_arch or report.arch) or "-",
         package_arch = package_field("homegate", "Architecture")
     }

@@ -67,7 +67,19 @@ class Runtime(RecoveryRuntime):
     def test_update_and_delete_terminal_results_match_checkpoints(self):
         self.add(record(1),record(2,rr='other'));self.finish();self.assertEqual(self.terminal()['result'],'updated');self.collect();self.writer()
     def test_multi_delete_terminal_has_full_confirmed_count(self):
-        self.add(*(record(i,value='2001:db8::2') for i in [1,2,3]));self.finish(self.payload(operation='delete'));self.assertEqual(self.terminal()['affected'],3);self.collect();self.writer()
+        self.add(*(record(i,value='2001:db8::2') for i in [1,2,3]))
+        rechecked=False
+        def hook(action,q):
+            nonlocal rechecked
+            if action=='DescribeRecordList' and 1 not in self.db and not rechecked:
+                rechecked=True
+                return 200,{'Response':{'RequestId':'fixture','RecordCountInfo':{'TotalCount':3,'ListCount':2},'RecordList':list(self.db.values())}}
+        self.hook=hook
+        self.finish(self.payload(operation='delete'))
+        self.assertTrue(rechecked)
+        self.assertEqual(self.terminal()['affected'],3)
+        self.assertEqual([json.loads(call['body'])['RecordId'] for call in self.mutations()],[1,2,3])
+        self.collect();self.writer()
     def test_unknown_observation_cannot_authorize_archive(self):
         self.pending();self.assertEqual(self.reconcile(durable=True)['observation'],'desired-present');self.assertFalse((self.journal/'terminal').exists());self.lose_volatile();self.collect(7);self.blocked()
     def test_confirmed_terminal_can_be_observed_without_collection(self):

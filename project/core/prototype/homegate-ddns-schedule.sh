@@ -16,6 +16,8 @@ case "$action" in serve) [ "$ddns_schedule_enabled" = true ] && [ "$ddns_schedul
     status) [ "$#" -eq 1 ] || fail 2;; stop|reap) [ "$#" -eq 2 ] && [ "$2" = --confirm ] || fail 2;;
     quiescent) case "$#:${2:-}" in 1:|2:--startup-read) ;;*) fail 2;;esac;;
     acme-compatible) [ "$ddns_schedule_closeout_enabled" = true ] && [ "$#" -eq 1 ] || fail 2;;
+    pending-wake) [ "$ddns_schedule_events_enabled:$ddns_schedule_closeout_enabled" = true:true ] && [ "$#" -eq 2 ] || fail 2
+        batch_pid=$2;;
     event) [ "$ddns_schedule_events_enabled" = true ] && [ "$#" -eq 4 ] || fail 2
         event_action=$2;event_interface=$3;event_device=$4
         case "$event_action" in ifup|ifupdate|ifdown) ;; *) fail 2;; esac
@@ -152,6 +154,11 @@ wake_take() {
     if exists "$work/wake";then token_file "$work/wake" && rm -f "$work/wake" && fsync "$work" || return 1;woke=true;fi
     exec 4>&-
 }
+admit_wan_wake() {
+    [ "$mode:$ddns_schedule_closeout_enabled:$ddns_schedule_events_enabled:$network_check" = serve:true:true:false ] || return 0
+    wake_take || return 1
+    if [ "$woke" = true ]; then network_check=true;fi
+}
 token_publish() {
     target=$1
     if exists "$target";then token_file "$target" || return 1;return 0;fi
@@ -174,6 +181,17 @@ validate_control() {
         esac
     done
 }
+if [ "$action" = pending-wake ]; then
+    private_file "$runlock" && private_file "$control" && open_control || fail 4
+    read_lease && alive && stop_content || fail
+    [ "$lease_mode:$live:$stopping" = serve:true:false ] && token_file "$work/wake" || fail 4
+    # Only the regular batch belonging to this live schedule can request handoff.
+    info=$(lua "$dir/worker-process.lua" info "$$" none) || fail
+    caller=${info#*:};[ "${caller%%:*}" = "$batch_pid" ] || fail 4
+    info=$(lua "$dir/worker-process.lua" info "$batch_pid" none) || fail
+    parent=${info#*:};[ "${parent%%:*}" = "$pid" ] || fail 4
+    exit 0
+fi
 if [ "$action" = acme-compatible ]; then
     private_file "$runlock" && private_file "$control" && read_lease && alive && stop_read || fail 4
     [ "$lease_mode:$live:$stopping" = serve:true:false ] || fail 4
@@ -202,7 +220,13 @@ if [ "$action" = quiescent ]; then
         [ "$lock_result" = 3 ] && [ "${2:-}" = --startup-read ] && fail 8
         fail 4
     fi
-    ash "$dir/homegate-config-prototype.sh" --persistent writer-check >/dev/null 2>/dev/null || fail 4
+    if ! ash "$dir/homegate-config-prototype.sh" --persistent writer-check >/dev/null 2>/dev/null; then
+        if exists "$store/dns-operation"; then
+            printf '{"api_version":1,"prototype":true,"ok":false,"phase":"ddns-quiescent","failure_step":"dns-recovery-required","effect":"none","write_ready":false}\n'
+            exit 4
+        fi
+        fail 4
+    fi
     for p in "$run/".dns-check-* "$run/".ddns-plan-*; do ! exists "$p" || fail 4;done
     if exists "$run/ddns-ui-jobs";then ash "$dir/homegate-ddns-job.sh" check-quiescent >/dev/null 2>/dev/null || fail 4;fi
     printf '{"api_version":1,"prototype":true,"ok":true,"phase":"ddns-quiescent","quiescent":true,"point_in_time":true,"effect":"none","write_ready":false,"production_ready":false}\n'
@@ -308,15 +332,26 @@ while :; do
     fi
     [ "$admission" = 0 ] || finish false blocked 4
     binding && [ "$binding_seen" = "$bound" ] || finish false changed 4
-    states=
-    for rule in $names; do
-        info=$(ash "$dir/homegate-ddns-state.sh" status "$rule" 9>&- 2>/dev/null | lua "$dir/homegate-ddns-schedule.lua" state "$revision" "$rule" 9>&- 2>/dev/null) || finish false failed 7
-        status=${info%%:*};delay=${info#*:}
-        states=${states:+$states }$rule:$status:$delay
-    done
-    decision=$(lua "$dir/homegate-ddns-schedule.lua" decision $states 9>&- 2>/dev/null) || finish false failed 7
-    wait_for=${decision#*:};decision=${decision%%:*}
-    case "$decision" in ready|wait) ;; idle) finish true idle 0;; blocked) finish false blocked 4;; *) finish false failed 7;; esac
+    # The WAN batch checks every rule under these same locks before sampling.
+    admit_wan_wake || finish false failed 7
+    decision=ready
+    if [ "$network_check:$control_busy" = false:false ]; then
+        states=
+        for rule in $names; do
+            info=$(ash "$dir/homegate-ddns-state.sh" status "$rule" 9>&- 2>/dev/null | lua "$dir/homegate-ddns-schedule.lua" state "$revision" "$rule" 9>&- 2>/dev/null) || finish false failed 7
+            status=${info%%:*};delay=${info#*:}
+            states=${states:+$states }$rule:$status:$delay
+            admit_wan_wake || finish false failed 7
+            [ "$network_check:$control_busy" = false:false ] || break
+        done
+        if [ "$network_check:$control_busy" = false:false ]; then
+            decision=$(lua "$dir/homegate-ddns-schedule.lua" decision $states 9>&- 2>/dev/null) || finish false failed 7
+            wait_for=${decision#*:};decision=${decision%%:*}
+            case "$decision" in ready|wait) ;; idle) finish true idle 0;; blocked) finish false blocked 4;; *) finish false failed 7;; esac
+            admit_wan_wake || finish false failed 7
+        fi
+    fi
+    if [ "$control_busy" = true ];then business_unlock;sleep "$poll_delay" || finish false failed 7;continue;fi
     if [ "$decision" = wait ] && [ "$network_check" = false ]; then
         emit true waiting '' || fail;business_unlock
         now || finish false clock_invalid 7;[ "$mode" != serve ] || [ "$wait_for" -le 60 ] || wait_for=60;wake=$((moment+wait_for));[ "$mode" = serve ] || [ "$wake" -le "$deadline" ] || wake=$deadline
@@ -347,11 +382,11 @@ while :; do
     confirm=--confirm;closed=
     if [ "$mode:$ddns_schedule_closeout_enabled" = serve:true ]; then
         # Forget only a verified closed index before the next due batch.
-        if exists "$store/dns-batch-results"; then
+        if [ "$network_check" = false ] && exists "$store/dns-batch-results"; then
             ash "$dir/homegate-ddns-batch-results.sh" forget --confirm 4>&- 9>&- >/dev/null || finish false blocked 4
         fi
         confirm=--confirm-closeouts;closed=retired
-        [ "$network_check" = false ] || confirm=--confirm-network-change
+        if [ "$network_check" = true ]; then confirm=--confirm-network-change;closed=retired-network;fi
     fi
     ash "$dir/homegate-ddns-batch.sh" sync "$confirm" 4>&- 9>&- > "$work/batch" 2>/dev/null & child=$!
     child_info=$(lua "$dir/worker-process.lua" info "$child" none 2>/dev/null) || fail
@@ -371,6 +406,8 @@ while :; do
     selection=;for item in $names; do selection=${selection:+$selection,}$item;done
     effect=$(lua "$dir/homegate-ddns-schedule.lua" batch "$revision" "$rc" "$selection" ${closed:+"$closed"} < "$work/batch" 9>&- 2>/dev/null) || { last_effect=unknown;finish false failed 7; }
     case "$effect" in
+        idle) finish true idle 0;;
+        blocked) finish false blocked 4;;
         retry_sample)
             [ "$mode" = serve ] || finish false failed 7
             business_unlock
@@ -379,11 +416,11 @@ while :; do
             continue;;
         unknown) last_effect=unknown;finish false reconciliation_required 4;;
         confirmed) last_effect=confirmed;finish false blocked 4;;
-        closed) last_effect=confirmed;;
-        none) ;;
+        closed|wan_handoff_confirmed) last_effect=confirmed;;
+        none|wan_handoff) ;;
         *) last_effect=unknown;finish false failed 7;;
     esac
-    case "$rc" in 0|1|4) ;; *) finish false failed 7;; esac
+    case "$rc" in 0|1|4|76) ;; *) finish false failed 7;; esac
     network_check=false
     business_unlock
 done

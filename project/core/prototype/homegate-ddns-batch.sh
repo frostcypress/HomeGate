@@ -5,12 +5,13 @@ umask 077
 export LC_ALL=C
 ddns_batch_enabled=false
 ddns_batch_closeout_enabled=false
-rows=;effect=none;sampled=false;closeouts=false;network_check=false;selected=
+rows=;effect=none;sampled=false;closeouts=false;network_check=false;ordinary_closeouts=false;selected=
 fail() { printf '{"api_version":1,"prototype":true,"ok":false,"phase":"ddns-batch","effect":"%s","sampled":%s,"write_ready":false,"rules":[%s],"error":"DDNS batch is unavailable"}\n' "$effect" "$sampled" "$rows";exit "${1:-7}"; }
 [ "$ddns_batch_enabled" = true ] && [ "${1:-}" = sync ] || fail 2
 case "${2:-}:$#" in
     --confirm:2) ;;
-    --confirm-closeouts:2|--confirm-rule:3) [ "$ddns_batch_closeout_enabled" = true ] || fail 2;closeouts=true;;
+    --confirm-closeouts:2) [ "$ddns_batch_closeout_enabled" = true ] || fail 2;closeouts=true;ordinary_closeouts=true;;
+    --confirm-rule:3) [ "$ddns_batch_closeout_enabled" = true ] || fail 2;closeouts=true;;
     --confirm-network-change:2) [ "$ddns_batch_closeout_enabled" = true ] || fail 2;closeouts=true;network_check=true;;
     *) fail 2;;
 esac
@@ -36,7 +37,7 @@ for fd in 6 7; do
 done
 if [ "$closeouts" = true ]; then
     for p in "$store/.dns-batch-results-next" "$store/dns-settled" "$store/dns-collection" "$store/.dns-collection-next"; do ! exists "$p" || fail 4;done
-    [ -n "$selected" ] || ! exists "$store/dns-batch-results" || fail 4
+    [ -n "$selected" ] || [ "$network_check" = true ] || ! exists "$store/dns-batch-results" || fail 4
 fi
 ash "$dir/homegate-config-prototype.sh" --persistent writer-check >/dev/null 2>/dev/null || fail 4
 for p in "$run/".dns-check-* "$run/".ddns-plan-*; do ! exists "$p" || fail 4;done
@@ -57,9 +58,13 @@ for rule in $names; do
     pre_rows=${pre_rows:+$pre_rows,}$row
 done
 report() { ok=false;[ "$1" != 0 ] || ok=true;printf '{"api_version":1,"prototype":true,"ok":%s,"phase":"ddns-batch","configuration_revision":%s,"effect":"%s","sampled":%s,"write_ready":false,"rules":[%s]}\n' "$ok" "$revision" "$effect" "$sampled" "$rows";exit "$1"; }
+if [ "$network_check" = true ]; then
+    decision=$(printf '{"rules":[%s]}\n' "$pre_rows" | lua "$dir/homegate-ddns-batch.lua" network-admission "$revision" 9>&- 2>/dev/null) || fail
+    case "$decision" in idle|blocked) rows=$pre_rows;report 4;; ready|wait) ;; *) fail;; esac
+fi
 if [ "$due" = false ]; then rows=$pre_rows;report 4;fi
-if [ -n "$selected" ] && exists "$store/dns-batch-results"; then
-    ash "$dir/homegate-ddns-batch-results.sh" forget --confirm >/dev/null 2>/dev/null || fail 4
+if { [ -n "$selected" ] || [ "$network_check" = true ]; } && exists "$store/dns-batch-results"; then
+    ash "$dir/homegate-ddns-batch-results.sh" forget --confirm 9>&- >/dev/null 2>/dev/null || fail 4
 fi
 job=$$;work=$run/.ddns-plan-$job
 ticket=$(lua "$dir/cloudflare-codec.lua" nonce < /proc/sys/kernel/random/uuid 2>/dev/null) || fail
@@ -102,6 +107,14 @@ exec 5<"$work/envelope" 8>"$work/call" || fail
 discard_sample || fail
 sampled=true;result=0
 for rule in $names; do
+    # A completed prefix can yield before the next rule. The schedule consumes
+    # the wake and starts a new batch with a fresh address sample.
+    if [ "$ordinary_closeouts" = true ] && [ -n "$rows" ] && [ "$effect" != unknown ] &&
+        exists "$run/ddns-schedule/wake" &&
+        ash "$dir/homegate-ddns-schedule.sh" pending-wake "$job" 5>&- 8>&- 9>&- >/dev/null 2>/dev/null; then
+        exec 5<&- 8>&-
+        report 76
+    fi
     rc=0;previous_effect=$effect;effect=unknown
     mode=batch-sync-internal;[ -z "$selected" ] || mode=batch-sync-manual
     [ "$network_check" = false ] || mode=batch-sync-network

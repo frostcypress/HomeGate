@@ -16,6 +16,9 @@ class Providers(unittest.TestCase):
  def codes(self,r):return {x['code'] for x in r['issues']}
  def test_reuses_installed_without_SDK_replacement(self):
   r=self.assess();self.assertTrue(r['declared_provider_set_closed']);self.assertEqual(r['selected_providers']['libc']['origin'],'reuse-installed');self.assertEqual(r['automatic_additional_packages'],[]);self.assertFalse(r['deployable']);self.assertFalse(r['target_verified'])
+ def test_selects_atomic_helper_from_native_component_set(self):
+  c=candidates();c[0]['Depends']+=', homegate-atomic';c.append(row('homegate-atomic','libc'))
+  r=self.assess(c);self.assertTrue(r['declared_provider_set_closed']);self.assertIn('homegate-atomic',r['selected_providers'])
  def test_unique_versioned_virtual_provider(self):
   c=candidates();c[0]['Depends']+=', ip6tables (= 2)';i=inventory();i['installed']['legacy-fw']=row('legacy-fw',provides='ip6tables (= 2)')
   r=self.assess(c,i);self.assertTrue(r['declared_provider_set_closed']);self.assertIn('legacy-fw',r['selected_providers'])

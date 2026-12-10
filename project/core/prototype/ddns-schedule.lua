@@ -42,7 +42,7 @@ function M.decision(rows)
     if wait then return 'wait',wait end
     return 'idle',0
 end
-function M.batch(raw,d,revision,rc,names,json,closeouts)
+function M.batch(raw,d,revision,rc,names,json,closeouts,network)
     if type(d)~='table' or type(d.rules)~='table' or #d.rules>#names or d.configuration_revision~=tonumber(revision) or
         d.api_version~=1 or d.prototype~=true or d.phase~='ddns-batch' or d.ok~=(rc=='0') or type(d.sampled)~='boolean' or d.write_ready~=false or
         (d.effect~='none' and d.effect~='confirmed' and d.effect~='unknown') then return nil end
@@ -68,17 +68,29 @@ function M.batch(raw,d,revision,rc,names,json,closeouts)
         if closed then rows[i]=rows[i]:sub(1,-2)..',"closeout":"retired"}' end
     end
     local error=d.error~=nil
+    local handoff=rc=='76' and closeouts and not network and not error and d.sampled and
+        aggregate~='unknown' and all_closed and #d.rules>0 and #d.rules<#names
     if error then if d.error~='DDNS batch is unavailable' or rc=='0' or rc=='1' then return nil end
-    elseif rc~='0' and rc~='1' and rc~='4' then return nil end
-    if not error and (#d.rules~=#names or d.effect~=aggregate) then return nil end
+    elseif rc~='0' and rc~='1' and rc~='4' and not handoff then return nil end
+    if not error and ((not handoff and #d.rules~=#names) or d.effect~=aggregate) then return nil end
     if error and d.effect~=aggregate and d.effect~='unknown' then return nil end
     local expected=string.format('{"api_version":1,"prototype":true,"ok":%s,"phase":"ddns-batch","configuration_revision":%s,"effect":"%s","sampled":%s,"write_ready":false,"rules":[%s]}\n',tostring(d.ok),revision,d.effect,tostring(d.sampled),table.concat(rows,','))
     if error then
         expected=string.format('{"api_version":1,"prototype":true,"ok":false,"phase":"ddns-batch","effect":"%s","sampled":%s,"write_ready":false,"rules":[%s],"error":"DDNS batch is unavailable"}\n',d.effect,tostring(d.sampled),table.concat(rows,','))
     end
     if raw~=expected then return nil end
+    if rc=='76' then
+        if not handoff then return nil end
+        return aggregate=='confirmed' and 'wan_handoff_confirmed' or 'wan_handoff'
+    end
     if rc=='75' then
         return error and d.sampled==false and d.effect=='none' and #d.rules==0 and 'retry_sample' or nil
+    end
+    if network and rc=='4' and not d.sampled and d.effect=='none' then
+        if error then return #d.rules==0 and 'blocked' or nil end
+        local decision=M.decision(d.rules)
+        if not decision then return nil end
+        if decision=='idle' or decision=='blocked' then return decision end
     end
     return d.effect=='confirmed' and all_closed and not error and 'closed' or d.effect
 end

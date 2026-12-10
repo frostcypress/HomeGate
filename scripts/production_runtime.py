@@ -11,6 +11,10 @@ from online_release import PUBLIC_KEY_PATH, public_key
 
 BASE = 'usr/libexec/homegate/'
 COMPONENT_PACKAGES = {
+    'homegate-atomic': {
+        'usr/libexec/homegate-atomic/rename': (BASE+'components/account-rename', 0o755),
+        'usr/share/licenses/homegate-atomic/LICENSE': ('usr/share/licenses/homegate-core/atomic/LICENSE', 0o644),
+    },
     'homegate-nginx': {
         'usr/libexec/homegate-nginx/nginx': (BASE+'components/nginx', 0o755),
         'usr/share/licenses/homegate-nginx/LICENSE': ('usr/share/licenses/homegate-core/nginx/LICENSE', 0o644),
@@ -73,7 +77,7 @@ def payload(root, *, bundled=False):
     key=BASE+'project/core/prototype/homegate-config-prototype.sh'
     files[key]=files[key].replace(b'production_copy_enabled=true',b'production_copy_enabled=false')
     files['usr/bin/homegate']=(root/'packaging/production/native-cli.sh').read_bytes()
-    for name in ['native-cli.lua','native-service.sh','native-service.lua','native-package.sh','native-package.lua','native-adapters.sh','native-adapters.lua','native-access.lua','native-certificates.sh','native-certificates.lua','native-public.lua','native-public-listeners.lua','native-management.lua','native-luci-cache.lua','native-log.sh','native-dns-cleanup.sh']:
+    for name in ['native-cli.lua','native-service.sh','native-service.lua','native-package.sh','native-package.lua','native-adapters.sh','native-adapters.lua','native-access.lua','native-acme-account-crypto.lua','native-acme-account-confirm.lua','native-acme-account-import.lua','native-acme-account-preflight.sh','native-acme-account-preflight.lua','native-certificates.sh','native-certificates.lua','native-public.lua','native-public-listeners.lua','native-management.lua','native-luci-cache.lua','native-log.sh','native-dns-cleanup.sh']:
         files[BASE+name]=(root/'packaging/production'/name).read_bytes()
     files['etc/init.d/homegate']=(root/'packaging/production/homegate.init').read_bytes()
     files['etc/init.d/homegate-update']=(root/'packaging/production/homegate-update.init').read_bytes()

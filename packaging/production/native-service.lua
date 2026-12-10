@@ -183,6 +183,24 @@ elseif mode=='emit'then
 elseif mode=='alive'then
  local d=report(read('/var/run/homegate/native-service.json',16384))
  if d.phase~='native-service' or d.running~=true or not identity(d)then fail()end;return
+elseif mode=='status-busy'then
+ local raw=io.stdin:read(4097)
+ local d=raw and #raw<=4096 and json.parse(raw)
+ local observation={known=false}
+ if type(d)=='table' and d.ok==true and type(d.service)=='table' and type(d.coordinator)=='table'then
+  local state=d.coordinator.state
+  local running_states={starting=true,running=true,renewing=true,stopping=true}
+  if d.service.running==false and state=='stopped'then
+   observation={known=true,state=state,running=false}
+  elseif d.service.running==true and running_states[state] and d.service.healthy==(state=='running') and
+         type(d.runtime)=='table' and number(d.runtime.pid,999999999) and d.runtime.pid>=2 then
+   observation={known=true,state=state,running=true,healthy=d.service.healthy,pid=d.runtime.pid}
+  end
+ end
+ emit({api_version=1,native=true,ok=false,phase='native-service',effect='none',write_ready=false,
+       failure_step='status-configuration-busy',retryable=true,error='Configuration temporarily busy',
+       runtime_observation=observation})
+ os.exit(4)
 elseif mode=='status' or mode=='overview-status'then
  local live_flag=mode=='status' and arg[3] or arg[2]
  if live_flag~='true' and live_flag~='false'then fail()end

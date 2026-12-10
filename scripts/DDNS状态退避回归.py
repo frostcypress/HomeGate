@@ -100,6 +100,25 @@ class DNP(StateMixin,DNPBase):provider='dnspod'
 class Boundaries(CF):
     def test_read_only_status_does_not_create_cache_or_sample(self):
         out=self.status();self.assertEqual(out['status'],'unauthorized');self.assertFalse(self.state_dir.exists());self.assertFalse(self.netlog.exists());self.grant();self.assertEqual(self.status()['status'],'ready');self.assertFalse(self.state_dir.exists());self.assertEqual(self.calls,[])
+    def test_status_uses_one_writer_check_and_blocks_on_failure(self):
+        self.grant()
+        checks=self.base/'writer-check-calls'; reject=self.base/'reject-writer-check'
+        script=self.engine.read_text().split('\n',1)
+        remember=f'''if [ "${{1:-}}:${{2:-}}" = --persistent:writer-check ]; then
+    printf 'check\\n' >> "{checks}"
+    [ ! -f "{reject}" ] || exit 4
+fi
+'''
+        self.engine.write_text(script[0]+'\n'+remember+script[1])
+        out=self.status()
+        self.assertEqual((out['status'],out['authorized'],out['blocked']),('ready',True,False))
+        self.assertEqual(checks.read_text().splitlines(),['check'])
+        reject.touch()
+        out=self.status()
+        self.assertEqual((out['status'],out['authorized'],out['blocked']),('blocked',False,True))
+        self.assertEqual(checks.read_text().splitlines(),['check','check'])
+        self.managed(4)
+        self.assertFalse(self.state_dir.exists());self.assertEqual(self.calls,[])
     def test_network_failure_backoff_increments_and_caps(self):
         self.grant();self.settings['addresses']='';self.control.write_text(json.dumps(self.settings));out=self.managed(1);self.assertEqual(out['phase'],'ddns-plan');self.assertEqual(self.status()['status'],'retry_wait');self.assertEqual(self.status()['retry_in'],300);self.managed(4);self.tick(1300);self.managed(1);self.assertEqual(self.status()['failures'],2);self.assertEqual(self.calls,[])
     def test_auth_failure_pauses_until_explicit_safe_reset(self):

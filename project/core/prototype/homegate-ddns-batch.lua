@@ -58,6 +58,16 @@ if arg[1]=='names' then
     local joined=table.concat(names,',');local checked=authority.selection(joined,planner.id)
     if not checked or backup.json(checked)~=backup.json(names) then fail() end
     io.write(table.concat(names,'\n')..'\n');return
+elseif arg[1]=='network-admission' then
+    if arg[3] then fail() end
+    local raw=io.stdin:read(65537) or ''
+    if #raw>65536 then fail() end
+    local doc,types=shared.parse(raw)
+    if not doc or types.rules~='array' then fail() end
+    local policy=assert(loadfile(dir..'/ddns-schedule.lua'))()
+    local decision=policy.decision(doc.rules)
+    if not decision then fail() end
+    io.write(decision..'\n');return
 elseif arg[1]=='row' or arg[1]=='row-closed' or arg[1]=='row-observed' then
     if arg[5] then fail() end
     local raw=io.stdin:read(65537) or '';if #raw>65536 then fail() end

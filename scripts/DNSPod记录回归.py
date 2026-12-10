@@ -63,7 +63,7 @@ class Runtime(ReadRuntime):
             fields={'Domain','Offset','Limit','ErrorOnEmpty'}
             items=list(self.db.values())
             if 'RecordType' in q:
-                self.assertEqual(q['RecordType'],'TXT')
+                self.assertIn(q['RecordType'],('TXT','AAAA'))
                 fields.update(('SubDomain','RecordType'))
                 items=[r for r in items if r['Type']==q['RecordType'] and r['Name']==q['SubDomain']]
             self.assertEqual(set(q),fields)
@@ -140,7 +140,91 @@ class Runtime(ReadRuntime):
     def test_invalid_or_unsafe_numeric_id_refused(self):
         self.add(record(9007199254740992));self.records(expected=1);self.assertEqual(self.mutations(),[]);self.clean()
     def test_delete_without_effect_stays_unknown(self):
-        self.add(record(1,value='2001:db8::2'));self.hook=lambda a,q:(200,{'Response':{'RequestId':'fixture'}}) if a=='DeleteRecord' else None;self.uncertain(self.records(self.payload(operation='delete'),1))
+        self.add(record(1,value='2001:db8::2'))
+        self.hook=lambda a,q:(200,{'Response':{'RequestId':'fixture'}}) if a=='DeleteRecord' else None
+        result=self.records(self.payload(operation='delete'),1)
+        self.assertEqual(result['provider_code'],'invalid_receipt')
+        self.assertEqual([self.action(call) for call in self.calls],['DescribeRecordList','DescribeRecord','DeleteRecord','DescribeRecordList','DescribeRecordList'])
+        self.uncertain(result)
+    def test_delete_waits_for_one_stale_readback_without_replaying_delete(self):
+        original=record(1,value='2001:db8::2')
+        unrelated=record(2,rr='other')
+        self.add(original,unrelated)
+        stale_readbacks=0
+        def hook(action,params):
+            nonlocal stale_readbacks
+            if action=='DescribeRecordList' and 1 not in self.db and stale_readbacks==0:
+                stale_readbacks+=1
+                return 200,{'Response':{'RequestId':'fixture','RecordCountInfo':{'TotalCount':2,'ListCount':2},'RecordList':[original,unrelated]}}
+        self.hook=hook
+        result=self.records(self.payload(operation='delete'))
+        self.assertEqual((result['result'],result['effect'],result['affected']),('deleted','confirmed',1))
+        self.assertEqual(stale_readbacks,1)
+        self.assertEqual([self.action(call) for call in self.calls],['DescribeRecordList','DescribeRecord','DeleteRecord','DescribeRecordList','DescribeRecordList'])
+        self.assertEqual(set(self.db),{2});self.clean()
+    def test_delete_rescans_after_inconsistent_page_count(self):
+        original=record(1,value='2001:db8::2')
+        unrelated=record(2,rr='other')
+        self.add(original,unrelated)
+        post_delete_queries=[]
+        def hook(action,params):
+            if action=='DescribeRecordList' and 1 not in self.db:
+                post_delete_queries.append((params['Offset'],params.get('SubDomain'),params.get('RecordType')))
+                if 'RecordType' not in params:
+                    return 200,{'Response':{'RequestId':'fixture','RecordCountInfo':{'TotalCount':2,'ListCount':1},'RecordList':[unrelated]}}
+        self.hook=hook
+        result=self.records(self.payload(operation='delete'))
+        self.assertEqual((result['result'],result['effect'],result['affected']),('deleted','confirmed',1))
+        self.assertEqual(post_delete_queries,[(0,None,None),(0,'www','AAAA')])
+        self.assertEqual([self.action(call) for call in self.mutations()],['DeleteRecord'])
+        self.assertEqual(set(self.db),{2});self.clean()
+    def test_delete_with_two_inconsistent_readbacks_preserves_unknown(self):
+        removed=record(1,value='2001:db8::2')
+        unrelated=record(2,rr='other')
+        self.add(removed,unrelated)
+        post_delete_offsets=[]
+        def hook(action,params):
+            if action=='DescribeRecordList' and 1 not in self.db:
+                post_delete_offsets.append(params['Offset'])
+                if params.get('RecordType')=='AAAA':
+                    return 200,{'Response':{'RequestId':'fixture','RecordCountInfo':{'TotalCount':1,'ListCount':0},'RecordList':[]}}
+                return 200,{'Response':{'RequestId':'fixture','RecordCountInfo':{'TotalCount':2,'ListCount':1},'RecordList':[unrelated]}}
+        self.hook=hook
+        result=self.records(self.payload(operation='delete'),1)
+        self.assertEqual(result['provider_code'],'pagination_changed')
+        self.assertEqual(post_delete_offsets,[0,0])
+        self.assertEqual([self.action(call) for call in self.mutations()],['DeleteRecord'])
+        self.assertEqual(set(self.db),{2});self.uncertain(result)
+    def test_delete_scoped_read_rejects_records_outside_the_frozen_host_and_type(self):
+        self.add(record(1,value='2001:db8::2'),record(2,rr='other'))
+        def hook(action,params):
+            if action!='DescribeRecordList' or 1 in self.db:
+                return None
+            count=1 if params.get('RecordType')=='AAAA' else 2
+            return 200,{'Response':{'RequestId':'fixture','RecordCountInfo':{'TotalCount':count,'ListCount':1},'RecordList':[self.db[2]]}}
+        self.hook=hook
+        result=self.records(self.payload(operation='delete'),1)
+        self.assertEqual(result['provider_code'],'invalid_record')
+        self.assertEqual([self.action(call) for call in self.mutations()],['DeleteRecord'])
+        self.assertEqual(set(self.db),{2});self.uncertain(result)
+    def test_delete_scoped_read_checks_later_pages_for_original_id(self):
+        original=record(101,value='2001:db8::2')
+        self.add(*(record(i) for i in range(1,101)),original)
+        calls=[]
+        def hook(action,params):
+            if action!='DescribeRecordList' or 101 in self.db:
+                return None
+            if params.get('RecordType')!='AAAA':
+                return 200,{'Response':{'RequestId':'fixture','RecordCountInfo':{'TotalCount':101,'ListCount':0},'RecordList':[]}}
+            calls.append(params['Offset'])
+            page=[original] if params['Offset']==100 else list(self.db.values())
+            return 200,{'Response':{'RequestId':'fixture','RecordCountInfo':{'TotalCount':101,'ListCount':len(page)},'RecordList':page}}
+        self.hook=hook
+        result=self.records(self.payload(operation='delete'),1)
+        self.assertEqual(result['provider_code'],'invalid_receipt')
+        self.assertEqual(calls,[0,100])
+        self.assertEqual([json.loads(call['body'])['RecordId'] for call in self.mutations()],[101])
+        self.assertEqual(len(self.db),100);self.uncertain(result)
     def test_partial_delete_reports_confirmed_prefix_without_retry(self):
         self.add(record(1,value='2001:db8::2'),record(2,value='2001:db8::2'))
         self.hook=lambda a,q:(500,{'Response':{'Error':{'Code':'InternalError'}}}) if a=='DeleteRecord' and q['RecordId']==2 else None

@@ -3,6 +3,12 @@ hg_exists() { [ -e "$1" ] || [ -L "$1" ]; }
 hg_dir() { [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u:%a' "$1")" = 0:700 ]; }
 hg_file() { [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u:%a:%h' "$1")" = 0:600:1 ] && [ "$(stat -c %s "$1")" -le "${2:-262144}" ]; }
 hg_hex() { [ "${#1}" -eq "$2" ] || return 1;case "$1" in *[!0-9a-f]*) return 1;;esac; }
+hg_import_clear() {
+ local journal=/etc/homegate/acme/account-imports
+ if ! hg_exists "$journal";then return 0;fi
+ hg_dir "$journal" || return 1
+ ! hg_exists "$journal/$1"
+}
 HG_STORE=/etc/homegate/transactions
 HG_RUN=/var/run/homegate
 HG_ROOT=/etc/homegate/acme/jobs

@@ -10,12 +10,17 @@ fail() { printf '{"api_version":1,"prototype":true,"ok":false,"phase":"ddns-auth
 [ "$ddns_authority_enabled" = true ] || fail 2
 action=${1:-}
 cleanup=false
+writer_failure=4
 case "$action" in
  cleanup-check-rule|cleanup-snapshot-rule)
   [ "$native_ddns_authority_reads" = true ] || fail 2
   cleanup=true;shift;set -- "${action#cleanup-}" "$@";action=$1;;
 esac
-case "$action" in preview|preview-rules) [ "$#" -eq 2 ] || fail 2;selected=$2;; commit) [ "$#" -eq 2 ] && [ "${#2}" -eq 32 ] || fail 2;case "$2" in *[!0-9a-f]*) fail 2;; esac;confirmation=$2;; revoke|cancel) [ "$#" -eq 2 ] && [ "$2" = --confirm ] || fail 2;; check-rule|snapshot-rule) [ "$#" -eq 2 ] || fail 2;selected=$2;id_action=$action;action=check;[ "$id_action" != snapshot-rule ] || action=snapshot;; check|snapshot) [ "$#" -eq 1 ] || fail 2;; *) fail 2;; esac
+case "$action" in preview|preview-rules) [ "$#" -eq 2 ] || fail 2;selected=$2;; commit) [ "$#" -eq 2 ] && [ "${#2}" -eq 32 ] || fail 2;case "$2" in *[!0-9a-f]*) fail 2;; esac;confirmation=$2;; revoke|cancel) [ "$#" -eq 2 ] && [ "$2" = --confirm ] || fail 2;;
+ check-rule|check-state-rule|snapshot-rule)
+    [ "$#" -eq 2 ] || fail 2;selected=$2;id_action=$action;action=check
+    case "$id_action" in check-state-rule) writer_failure=6;; snapshot-rule) action=snapshot;; esac;;
+ check|snapshot) [ "$#" -eq 1 ] || fail 2;; *) fail 2;; esac
 PATH=/usr/sbin:/usr/bin:/sbin:/bin;export PATH
 unset IPKG_INSTROOT INIT_TRACE LUA_INIT LUA_PATH LUA_CPATH
 owner=$(id -u) || fail
@@ -49,7 +54,7 @@ if [ "$validation" = runtime-startup-snapshot-read ];then
   { ash "$dir/homegate-config-prototype.sh" --persistent "$validation" 3>&1 >/dev/null 2>/dev/null;printf '%s\n' "$?" >&5; } | cat >/dev/null
  )
  [ "$validated" = 0 ] || fail 4
-else ash "$dir/homegate-config-prototype.sh" --persistent writer-check 3>/dev/null >/dev/null 2>/dev/null || fail 4;fi
+else ash "$dir/homegate-config-prototype.sh" --persistent writer-check 3>/dev/null >/dev/null 2>/dev/null || fail "$writer_failure";fi
 if [ "$cleanup" = false ] && exists "$store/startup-active";then
  check=check
  [ "$native_ddns_authority_reads" = false ] || check=check-current
@@ -150,7 +155,7 @@ if [ "$cleanup" = true ]; then
     # Removal already authorizes the exact configured DDNS resource. This
     # path does not publish a runtime grant or enable a disabled service.
     revision=$current_revision;rule=$selected;format=HGDDNSAUTH1
-    scope || fail
+    [ "$action" = snapshot ] || scope || fail
 elif [ "$action" = commit ]; then
     read_record "$pending" && [ "$state:$nonce" = "enabled:$confirmation" ] && same_current || fail 5
     now=$(lua "$dir/worker-process.lua" now 2>/dev/null) || fail
@@ -164,14 +169,17 @@ elif [ "$action" = commit ]; then
     else publish_active || fail;fi
     discard_inert "$pending" && discard_inert "$preview_next" && fsync "$store" 2>/dev/null || fail
 else
-    ! exists "$next" && read_record "$active" && [ "$state" = enabled ] && same_current && scope || fail
+    ! exists "$next" && read_record "$active" && [ "$state" = enabled ] && same_current || fail
+    [ "$action" = snapshot ] || scope || fail
     fsync "$active" "$store" 2>/dev/null || fail
 fi
 [ -z "${id_action:-}" ] || lua "$dir/homegate-ddns-authority.lua" member "$rule" "$selected" >/dev/null 2>/dev/null || fail
 if [ "$action" = snapshot ]; then
+    [ "$format" != HGDDNSAUTH2 ] || [ "$ddns_multi_authority_enabled" = true ] || fail
     [ -p /proc/self/fd/3 ] && [ -f /proc/self/fd/4 ] && [ "$(stat -Lc '%u:%a:%h' /proc/self/fd/4)" = "$owner:600:1" ] || fail
-    ash "$dir/homegate-config-prototype.sh" --persistent "$snapshot_command" 3>&1 4>&- 8>&- 9>&- >/dev/null 2>/dev/null |
-        lua "$dir/homegate-ddns-authority.lua" snapshot "$revision" "${selected:-$rule}" 8>&- 9>&- 2>/dev/null || fail
+    provider=$(ash "$dir/homegate-config-prototype.sh" --persistent "$snapshot_command" 3>&1 4>&- 8>&- 9>&- >/dev/null 2>/dev/null |
+        lua "$dir/homegate-ddns-authority.lua" snapshot "$revision" "$rule" ${selected:+"$selected"} 8>&- 9>&- 2>/dev/null) || fail
+    case "$provider" in cloudflare|aliyun|dnspod|multiple) ;; *) fail;; esac
 fi
 public=$(public_scope) || fail
 printf '{"api_version":1,"prototype":true,"ok":true,"phase":"ddns-authority","configuration_revision":%s,%s,"provider":"%s","authorized":true,"service_started":false}\n' "$revision" "$public" "$provider"

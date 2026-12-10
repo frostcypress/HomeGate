@@ -70,6 +70,25 @@ class Runtime(BaseRuntime):
             self.auth('check-rule',name);_,single,raw=self.capture_scope(name);self.assertEqual(single,frame);self.assertEqual(json.loads(raw)['switches'],{k:'1' if k==name else '0' for k in ['ddns_a','ddns_b','ddns_c']})
         self.auth('check-rule','ddns_c',expected=7);_,frame,intent=self.capture_scope('ddns_c',7);self.assertEqual((frame,intent),(b'',b''))
         self.assertEqual(self.config_files(),self.before_config);self.assertEqual(self.log(),self.before_actions);self.assertFalse(self.running())
+    def test_authority_snapshots_read_config_once(self):
+        self.ordinary()
+        self.many()
+        reads=self.base/'snapshot-reads'
+        header,body=self.engine.read_text().split('\n',1)
+        audit=f'''case "${{1:-}}:${{2:-}}" in
+    --persistent:runtime-ddns-snapshot-read|--persistent:runtime-active-snapshot-read)
+        printf 'read\\n' >> "{reads}";;
+esac
+'''
+        self.engine.write_text(header+'\n'+audit+body)
+        for selected in [None,'ddns_a']:
+            reads.write_text('')
+            out,frame,intent=self.capture_scope(selected)
+            self.assertEqual(reads.read_text().splitlines(),['read'])
+            self.assertEqual(out['rules'],['ddns_a','ddns_b'])
+            self.assertEqual(out['provider'],'multiple')
+            self.assertTrue(frame)
+            self.assertEqual(json.loads(intent)['switches'],{'ddns_a':'1','ddns_b':'0' if selected else '1','ddns_c':'0'})
     def test_invalid_set_does_not_replace_active_or_pending(self):
         self.ordinary();self.many();before=self.active.read_bytes();pending=self.auth('preview-rules','ddns_a,ddns_c');raw=self.auth_pending.read_bytes()
         for value in ['ddns_a,missing','ddns_a,ddns_a','ddns_a,','ddns_a','ddns_a,../bad','*','ddns_a, ddns_b']:

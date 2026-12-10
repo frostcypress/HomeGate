@@ -70,6 +70,10 @@ local function decoded(args,input)
  local raw,code=core(args,input);return json.parse(raw),code
 end
 local update=not fixture and assert(loadfile(base..'/native-update.lua'))('library')
+local function package_update_status()
+ if fixture then return {ok=true,state='idle'} end
+ return assert(loadfile(base..'/native-online-update.lua'))('library').status()
+end
 local function check_update_url(value,expected)
  if value~='' and not update.valid_source(value) then return nil,'请输入有效的 HTTP 或 HTTPS 更新地址。' end
  local current=update.read_source()
@@ -283,8 +287,13 @@ local function stop_and_wait(protect_proxy)
  local started=uptime()
  local short_retries=3
  repeat
-  _,rc=core({'service-quiescent'})
+  local raw;raw,rc=core({'service-quiescent'})
   if rc==0 then return 0 end
+  if rc==4 then
+   local status=type(raw)=='string' and json.parse(raw)
+   if type(status)=='table' and status.phase=='native-service' and status.ok==false and
+      status.failure_step=='dns-recovery-required' then return rc,'dns-recovery-required' end
+  end
   local now=uptime()
   if not started or not now or now-started>=20 then break end
   if not wait_ms(short_retries>0 and 300 or 1000) then break end
@@ -477,6 +486,10 @@ function cursor:commit(pkg)
   restore_before_publish()
   return false
  end
+ if request.route=='config_reset' and not fixture then
+  local _,rc=call({'lua',proto..'/homegate-acme.lua','account-import-reset-check'},nil,32)
+  if rc~=0 then result.failure_stage='reset-acme-account-import-pending';return false end
+ end
  -- A write needs to know whether a coordinator owns the service. The full
  -- health report reads configuration twice and can be busy during a job.
  if not stop_for_save() then return false end
@@ -524,6 +537,7 @@ local stage_messages={
  ['reset-dns-cleanup']='云端解析清理未完成，本地设置和 DNS 凭据已保留。请核对 DNS 账户及任务状态后重试。',
  ['runtime-stop']='现有服务未能停止，请检查运行状态。',
  ['runtime-quiescent']='上一次服务操作尚未结束，请稍后再试。',
+ ['dns-recovery-required']='上一次 DNS 写入的结果待核对。请在 SSH 中运行 homegate recovery-status 查看恢复状态。',
  ['acme-cleanup-pending']='证书任务待收尾，本次更改未应用，原有服务继续运行。',
  ['editor-check']='配置未通过保存前检查，请刷新页面核对当前配置。',
  ['editor-busy']='配置正被另一项任务使用，请稍后再试。',
@@ -542,6 +556,7 @@ local stage_messages={
  ['legacy-certificate-adoption']='已有证书无法接管，请检查证书和私钥。',
  ['certificate-publication']='证书更新未完成，请检查证书状态。',
  ['zerossl-eab-save']='无法保存 ZeroSSL EAB 凭据，请重新填写后保存并应用。',
+ ['reset-acme-account-import-pending']='旧 ACME 账户导入待恢复，请先处理该事务。',
  ['runtime-enable']='服务启用检查未通过，请检查配置和恢复状态。',
  ['runtime-disable']='服务停用检查未通过，请检查当前运行状态。',
  ['runtime-boot-disable']='服务已停止，开机自启停用未确认。',
@@ -829,7 +844,7 @@ local function shell(command)
      end
      local _,cache_code=call({'ash',proto..'/homegate-access-region.sh','clear-cache','--confirm'})
      if cache_code~=0 then return refused_stage('reset-access-cache',cache_code) end
-     local _,eab_code=call({'lua',proto..'/homegate-acme.lua','eab-reset'},nil,32)
+     local _,eab_code=call({'ash',base..'/native-acme-account-preflight.sh','recover','--eab-reset'},nil,1024)
      if eab_code~=0 then return refused_stage('reset-zerossl-eab',eab_code) end
      local root='/etc/homegate/certs'
      if fs.lstat(root) then
@@ -1021,7 +1036,11 @@ modules['luci.template']={render=function(name,data)
   local row=pending and find('homegate',pending)
   if row and row.kind=='wol_host' then result.data.wol_pending_add=pending end
  end
- if name=='homegate/maintenance' and not fixture then result.data.plugin_update_url=update.read_source() end
+ if name=='homegate/maintenance' and not fixture then
+  result.data.plugin_update_url=update.read_source()
+  local upgrade=package_update_status()
+  if upgrade.state=='recovery' then result.data.package_upgrade={state=upgrade.state,target=upgrade.target} end
+ end
  if name=='homegate/overview' then result.data.update_check_enabled=true end
 end}
 modules['nixio.fs']={chmod=function(path)if files[path]then return true end;return false end,stat=function(path)
@@ -1098,8 +1117,7 @@ local ok,err=pcall(function()
   return
  end
  if request.route=='api/update_result' then
-  local data=fixture and {ok=true,state='idle'} or
-   assert(loadfile(base..'/native-online-update.lua'))('library').status()
+  local data=package_update_status()
   result.body=codec.json(data)
   result.headers['Content-Type']='application/json'
   result.ok=true

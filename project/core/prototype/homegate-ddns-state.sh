@@ -62,9 +62,18 @@ if [ "$batch" = true ]; then
 fi
 now=$(lua "$dir/worker-process.lua" now 2>/dev/null) || fail
 blocked=false;authorized=false;incomplete=false
-ash "$dir/homegate-config-prototype.sh" --persistent writer-check >/dev/null 2>/dev/null || blocked=true
 for p in "$run/".dns-check-* "$run/".ddns-plan-*; do ! exists "$p" || blocked=true;done
-if [ "$blocked" = false ]; then ash "$dir/homegate-ddns-authority.sh" check-rule "$rule" >/dev/null 2>/dev/null && authorized=true;fi
+if [ "$blocked" = false ]; then
+    # The authority check performs the same writer check under the inherited locks.
+    authority_rc=0
+    ash "$dir/homegate-ddns-authority.sh" check-state-rule "$rule" >/dev/null 2>/dev/null || authority_rc=$?
+    case "$authority_rc" in
+        0) authorized=true;;
+        6) blocked=true;;
+        4|7) ;;
+        *) ash "$dir/homegate-config-prototype.sh" --persistent writer-check >/dev/null 2>/dev/null || blocked=true;;
+    esac
+fi
 # status is read-only: do not create the cache directory just to query it.
 count=0
 if exists "$cache"; then

@@ -166,6 +166,10 @@ def prepare_kit(root,packages,destination, *, architecture='all', components=Non
         destination.mkdir(mode=0o700)
         receipt={'format':'homegate-native-kit-v1','scope':'source-candidate-not-target-acceptance','version':version,'architecture':architecture,'bundled_components':bundled,'source_payload_verified':True,'lifecycle_hook_validation':hook_validation,'control_archive_SHA256':controls,'sha256':{}}
         if bundled:
+            receipt['installed_package_files'] = {
+                package: sorted(name for name in files if name != 'etc/config/homegate')
+                for package, files in expected.items()
+            }
             receipt['installed_files_sha256'] = {
                 name:hashlib.sha256(raw).hexdigest()
                 for files in expected.values() for name,raw in files.items()
@@ -209,6 +213,14 @@ def build_offline_bundle(root, packages, destination, architecture, components, 
         if marker not in installer:
             raise ValueError('Missing offline installer template field: '+marker)
         installer=installer.replace(marker,value)
+    installed_paths = receipt.pop('installed_package_files')
+    installed_hashes = receipt['installed_files_sha256']
+    for package, marker in ((NAMES[0], '@CORE_SHA256SUMS@'), (NAMES[1], '@WEB_SHA256SUMS@')):
+        paths = installed_paths[package]
+        if not paths or marker not in installer:
+            raise ValueError('Missing offline package verification manifest: ' + package)
+        checksums = '\n'.join(f'{installed_hashes[name]}  {name}' for name in paths)
+        installer = installer.replace(marker, checksums)
     if re.search(r'@[A-Z_]+@',installer):
         raise ValueError('Unresolved offline installer template field')
     destination.mkdir(mode=0o700,parents=True)

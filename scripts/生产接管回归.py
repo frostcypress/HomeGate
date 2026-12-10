@@ -4,7 +4,7 @@
 Uses the actual staged scripts, fixed paths, UCI transaction and real pinned
 LuCI/CSRF. No host installation, host service change or remote provider calls.
 """
-import argparse,ast,hashlib,http.client,http.server,importlib.util,json,os,shutil,subprocess,sys,tempfile,threading,time,unittest
+import argparse,ast,base64,fcntl,hashlib,http.client,http.server,importlib.util,json,os,shutil,subprocess,sys,tempfile,threading,time,unittest
 from ipaddress import IPv6Address
 from pathlib import Path
 from urllib.parse import urlencode
@@ -19,7 +19,7 @@ NGINX=ROOT/'build/nginx';FIXTURE=ROOT/'build/nginx-fixture';PROXY=False;INSTALLE
 WOL=ROOT/'build/wol';WOL_FIXTURE=ROOT/'build/wol-fixture';ACTIONS=False
 ACTION_GROUPS=('cli_actions','web_access_actions','web_maintenance_actions','daemon_proxy')
 FIRMWARE_JOB_GROUPS=('migration','backup','rollback','recovery','cold_config_recovery','web_owner_refusal','cli_ddns','cli_ddns_unknown','cli_ddns_batch','daemon_ddns','daemon_proxy','daemon_maintenance','daemon_certificate_retry',
-                     'cli_acme','cli_acme_unknown','daemon_acme','web_acme','web_unknown','web_certificate','web_certificate_environment')
+                     'cli_acme','cli_acme_unknown','cli_acme_legacy_account_preflight','cli_acme_legacy_account_import','daemon_acme','web_acme','web_unknown','web_certificate','web_certificate_environment')
 
 def bundled_install():
     return INSTALLED is not None and (INSTALLED/'usr/libexec/homegate/components').is_dir()
@@ -31,8 +31,12 @@ def fixture_component(state, name):
     return state/'libexec'/('homegate-wol' if name=='send' else 'homegate-nginx')/name
 
 
-def setup_state(s, *, bin_ubus=False, switchable_setsid=False, cold_config=False, management_dns=False):
+def setup_state(s, *, bin_ubus=False, switchable_setsid=False, cold_config=False, management_dns=False, account_import=False):
     web.setup_state(s)
+    if account_import:
+        shutil.copyfile(ROOT/'packaging/components/homegate-atomic/src/rename.c',s/'account-rename.c')
+        subprocess.run(['cc','-O2','-std=c11','-Wall','-Wextra','-Werror','-o',str(s/'account-rename-real'),str(s/'account-rename.c')],
+                       check=True,timeout=20)
     if management_dns:
         (s/'etc/hosts').write_text('127.0.0.1 localhost\n::1 localhost\n2001:db8::2 router.example.test router.example.test.\n')
     if cold_config:
@@ -816,9 +820,81 @@ esac
         self.start_owner();self.wait_service(lambda d:d['state']=='running');self.cli('service-stop','--confirm');self.owner.wait(timeout=20)
         self.assertEqual(Path('/etc/homegate/transactions/ddns-authority').read_bytes(),grant)
     def test_daemon_source(self):
+        import fcntl
+
         s=self.enable_owner();self.cli('service-plan-set','-','-','-','open','--confirm');self.start_owner();self.wait_service(lambda d:d['state']=='running')
         receipt=lambda:subprocess.run(['/usr/sbin/ash','/usr/libexec/homegate/native-service.sh','receipt',Path('/etc/homegate/transactions/current').read_text().strip()],capture_output=True,timeout=8)
         self.assertEqual(receipt().returncode,0)
+        front=Path('/var/run/homegate/frontend.lock')
+        supervisor=Path('/etc/homegate/transactions/.supervisor.lock')
+        retries=STATE/'status-lock-retries'
+        sleeper=STATE/'tools/sleep'
+        self.assertFalse(sleeper.exists() or sleeper.is_symlink())
+        sleeper.write_text(r'''#!/bin/sh
+case "$(tr '\000' ' ' < /proc/$PPID/cmdline)" in
+    *'/native-service.sh status '|*'/native-service.sh check ') printf '%s\n' "$1" >> /teststate/status-lock-retries;;
+esac
+exec /fixture-host-bin/sleep "$@"
+''')
+        sleeper.chmod(0o755)
+        self.addCleanup(sleeper.unlink, missing_ok=True)
+
+        def retry_count():
+            return len(retries.read_text().splitlines()) if retries.exists() else 0
+
+        def assert_busy(report):
+            self.assertEqual((report['ok'],report['state_unknown'],report['failure_step'],report['retryable']),
+                             (False,True,'status-configuration-busy',True),report)
+            self.assertFalse(report['service']['healthy'])
+            self.assertEqual(report['runtime_observation'], {
+                'known':True,'state':'running','running':True,'healthy':True,'pid':self.owner.pid,
+            })
+
+        before=retry_count()
+        with supervisor.open('rb') as held:
+            fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with subprocess.Popen(['/usr/bin/homegate','status'],stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as request:
+                deadline=time.monotonic()+8
+                while retry_count()==before and request.poll() is None and time.monotonic()<deadline:
+                    time.sleep(.02)
+                self.assertEqual(retry_count(),before+1)
+                # A failed second lock must release the first before sleeping.
+                with front.open('rb') as available:
+                    fcntl.flock(available,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                fcntl.flock(held,fcntl.LOCK_UN)
+                stdout,stderr=request.communicate(timeout=8)
+                self.assertEqual((request.returncode,stderr),(0,b''),stdout)
+                report=json.loads(stdout)
+                self.assertTrue(report['ok'],report)
+                self.assertTrue(report['service']['healthy'],report)
+
+        for lock,action in ((front,'status'),(supervisor,'check')):
+            with lock.open('rb') as held:
+                fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                before=retry_count()
+                assert_busy(self.cli(action,ok=action=='status'))
+                self.assertEqual(retry_count(),before+2)
+                self.assertEqual(receipt().returncode,0)
+
+        front.chmod(0o644)
+        try:
+            before=retry_count()
+            invalid=self.cli('status')
+            self.assertEqual(invalid['failure_step'],'status-configuration',invalid)
+            self.assertTrue(invalid['state_unknown'],invalid)
+            self.assertNotIn('retryable',invalid)
+            self.assertNotIn('runtime_observation',invalid)
+            self.assertEqual(retry_count(),before)
+        finally:
+            front.chmod(0o600)
+        held_report=subprocess.run(['/usr/sbin/ash','/usr/libexec/homegate/project/core/prototype/homegate-health-read.sh',
+                                    'configuration-report-held'],capture_output=True,timeout=8)
+        self.assertEqual(held_report.returncode,4,held_report)
+        self.assertTrue(self.cli('status')['ok'])
+        checked=self.cli('check')
+        self.assertTrue(checked['ok'])
+        self.assertNotIn('runtime_observation',checked)
         public=Path('/etc/config/homegate');before=public.read_bytes();public.write_bytes(before+b'\n')
         self.assertNotEqual(receipt().returncode,0)
         d=self.wait_service(lambda d:d['state']=='restart_required');self.owner.wait(timeout=20);self.assertEqual(self.owner.returncode,1)
@@ -1789,7 +1865,14 @@ fi
         with Path('/var/run/homegate/frontend.lock').open('ab') as lease:
             fcntl.flock(lease,fcntl.LOCK_EX)
             p=subprocess.run(['/usr/bin/homegate','status'],capture_output=True,timeout=8);d=json.loads(p.stdout);self.assertEqual(p.returncode,0);self.assertFalse(d['ok']);self.assertFalse(d['service']['healthy']);self.assertTrue(d['state_unknown'])
+            self.assertEqual(d['runtime_observation'],{'known':True,'state':'stopped','running':False})
             p=subprocess.run(['/usr/bin/homegate','check'],capture_output=True,timeout=8);self.assertEqual(p.returncode,1);self.assertFalse(json.loads(p.stdout)['ok'])
+            stop=Path('/var/run/homegate/native-service.stop')
+            stop.touch(mode=0o600)
+            try:
+                self.assertEqual(self.cli('status')['runtime_observation'],{'known':False})
+            finally:
+                stop.unlink()
         lock=Path('/var/run/homegate/native-service.lock')
         lock.touch(mode=0o600)
         with lock.open('rb') as lease:
@@ -1805,6 +1888,11 @@ fi
             p=subprocess.run(['/usr/bin/homegate','check'],capture_output=True,timeout=8)
             self.assertEqual(p.returncode,1)
             self.assertTrue(json.loads(p.stdout)['state_unknown'])
+            with Path('/var/run/homegate/frontend.lock').open('rb') as busy:
+                fcntl.flock(busy,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                report=self.cli('status')
+                self.assertEqual(report['failure_step'],'status-configuration-busy',report)
+                self.assertEqual(report['runtime_observation'],{'known':False},report)
         for value in ['+00001024','00000000000000000000000000000000000001','20000']:
             self.assertEqual(self.cli('log-events',value)['events'],[])
         for value in ['0','20001','1e2','1.0','+','-1','0000','0x10',' 1']:
@@ -2372,6 +2460,407 @@ exec /usr/sbin/busybox flock "$@"
         d=self.cli('cert-renew');self.assertTrue(d['ok']);self.assertEqual(len(d['results']),1);self.assertEqual(d['results'][0]['state'],'issued')
         self.assertEqual(self.cli('cert-renew')['results'],[])
         self.assertEqual(len(json.loads((STATE/'acme-fixture.json').read_text())['orders']),1);self.verify_unchanged()
+    def test_cli_acme_legacy_account_preflight(self):
+        session=self.login()
+        self.cfg('prepare',session)
+        account=self.cfg('preview_account',session,id='dns_a',name='DNS account',provider='cloudflare')['report']
+        self.cfg('apply',session,confirmation=account['confirmation'],consent='1')
+        self.cfg('secret_put',session,id='dns_a',provider='cloudflare',slot='secret',value='SECRET_SENTINEL',consent='1')
+        self.publish(session)
+        self.acme_config(session,'production')
+
+        root=Path('/etc/homegate/acme')
+        accounts=root/'accounts'
+        configuration=Path('/etc/config/homegate')
+        current=Path('/etc/homegate/transactions/current')
+        production='https://acme-v02.api.letsencrypt.org/directory'
+        staging='https://acme-staging-v02.api.letsencrypt.org/directory'
+        zeros='https://acme.zerossl.com/v2/DV90'
+        kid='https://acme-v02.api.letsencrypt.org/acme/acct/123456789'
+        key=subprocess.check_output(['openssl','ecparam','-name','prime256v1','-genkey','-noout'],timeout=5)
+        other=subprocess.check_output(['openssl','ecparam','-name','prime256v1','-genkey','-noout'],timeout=5)
+        der=subprocess.check_output(['openssl','pkey','-pubout','-outform','DER'],input=key,timeout=5)
+
+        def b64(data):
+            return base64.urlsafe_b64encode(data).rstrip(b'=').decode()
+
+        jwk={'crv':'P-256','kty':'EC','x':b64(der[-64:-32]),'y':b64(der[-32:])}
+        thumbprint=b64(hashlib.sha256(json.dumps(jwk,sort_keys=True,separators=(',',':')).encode()).digest())
+
+        def put(path,data):
+            path.write_bytes(data)
+            path.chmod(0o600)
+
+        def snapshot():
+            paths=[configuration,current,*sorted(root.rglob('*'))]
+            return [(p.as_posix(),p.is_symlink(),p.lstat().st_mode,p.lstat().st_mtime_ns,
+                     os.readlink(p) if p.is_symlink() else p.read_bytes() if p.is_file() else None) for p in paths]
+
+        def expect(status,reason=None,certificate='cert_a',exit_code=None):
+            before=snapshot()
+            p=subprocess.run(['/usr/bin/homegate','acme-legacy-account-preflight',certificate],capture_output=True,timeout=10)
+            self.assertEqual(p.returncode,exit_code if exit_code is not None else int(status=='blocked'),p.stdout)
+            result=json.loads(p.stdout)
+            self.assertEqual((result['status'],result.get('reason')),(status,reason),result)
+            self.assertEqual((result['effect'],result['write_ready']),('none',False))
+            self.assertFalse(result['ca_account_verified'])
+            self.assertFalse(set(result)&{'kid','jwk_thumbprint','account_url','directory','account_key','eab_profile'})
+            self.assertEqual(p.stderr,b'')
+            self.assertEqual(snapshot(),before)
+            return result
+
+        def metadata(ca_directory,account_url,**overrides):
+            path=accounts/(hashlib.sha256(ca_directory.encode()).hexdigest()+'.json')
+            values={'directory':ca_directory,'kid':account_url,'jwk_thumbprint':thumbprint}
+            put(path,json.dumps({**values,**overrides}).encode())
+            return path
+
+        expect('blocked','acme_certificate_required',certificate='missing')
+        expect('blocked','legacy_key_missing')
+        root.mkdir(mode=0o700,exist_ok=True)
+        accounts.mkdir(mode=0o700,exist_ok=True)
+        put(root/'account.key',b'invalid fixture key')
+        expect('blocked','legacy_key_invalid')
+        put(root/'account.key',key)
+        expect('blocked','legacy_metadata_missing')
+        metadata(production,kid,directory_override=staging)
+        expect('blocked','legacy_metadata_invalid')
+        path=metadata(production,kid,directory=staging)
+        expect('blocked','legacy_directory_mismatch')
+        metadata(production,kid,jwk_thumbprint='different')
+        expect('blocked','legacy_key_mismatch')
+        metadata(production,kid.replace('acme-v02','acme-staging-v02'))
+        expect('blocked','legacy_account_origin_mismatch')
+        metadata(production,kid)
+        result=expect('requires_ca_account_proof')
+        self.assertEqual((result['ca'],result['environment'],result['configuration_revision']),
+                         ('letsencrypt','production',int(current.read_text())))
+        original=configuration.read_bytes()
+        put(configuration,original+b'\n')
+        expect('blocked','configuration_source_mismatch')
+        put(configuration,original)
+
+        scope=accounts/'letsencrypt-production'
+        def account_leaf(scope):
+            leaf=scope
+            for part in ('ca',*zeros.removeprefix('https://').split('/')):
+                leaf.mkdir(mode=0o700,exist_ok=True)
+                leaf=leaf/part
+            leaf.mkdir(mode=0o700)
+            return leaf
+
+        leaf=account_leaf(scope)
+        put(leaf/'account.key',other)
+        binding=leaf/'ca.conf'
+        put(binding,f"ACCOUNT_URL='{kid}'\n".encode())
+        expect('blocked','destination_conflict')
+        put(leaf/'account.key',key)
+        put(binding,f"ACCOUNT_URL='{kid}1'\n".encode())
+        expect('blocked','destination_conflict')
+        put(binding,f"ACCOUNT_URL='{kid}'\nCA_KEY_HASH='invalid'\n".encode())
+        expect('blocked','destination_conflict')
+        saved_hash=base64.b64encode(hashlib.sha256(key).digest()).decode()
+        put(binding,f"ACCOUNT_URL='{kid}'\nCA_KEY_HASH='{saved_hash}'\n".encode())
+        expect('existing_binding_matches')
+        binding.unlink()
+        binding.symlink_to(path)
+        expect('blocked','destination_conflict')
+        binding.unlink()
+        put(binding,f"ACCOUNT_URL='{kid}'\n".encode())
+        put(scope/'account.conf',b"UNEXPECTED='fixture'\n")
+        expect('blocked','destination_conflict')
+        (scope/'account.conf').unlink()
+
+        for lock in ('/var/run/homegate/frontend.lock','/etc/homegate/transactions/.supervisor.lock'):
+            with open(lock,'rb') as f:
+                fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                expect('blocked','configuration_busy',exit_code=4)
+
+        self.assertFalse((STATE/'acme-fixture.json').exists())
+        self.verify_acme_account_confirmation('cert_a',kid,jwk,snapshot)
+        self.acme_config(session,'staging')
+        expect('blocked','legacy_metadata_missing')
+        staging_kid=kid.replace('acme-v02','acme-staging-v02')
+        metadata(staging,staging_kid)
+        self.assertEqual(expect('requires_ca_account_proof')['environment'],'staging')
+        self.assertFalse((STATE/'acme-fixture.json').exists())
+        self.verify_acme_account_confirmation('cert_a',staging_kid,jwk,snapshot)
+
+        secret=b64(b'PRIVATE_FIXTURE_ZERO_EAB')
+        form={'mode':'save','public_service_count':'1','public_service_1_account_id':'dns_a',
+              'public_service_1_zone':'example.test','public_service_1_host':'zero','public_service_1_https':'1',
+              'public_service_1_cert_ca':'zerossl','public_service_1_cert_environment':'production',
+              'public_service_1_external_port':'56813','public_service_1_target':'http://192.0.2.50:8080',
+              'zerossl_eab_id':'fixture-eab-id','zerossl_eab_hmac':secret}
+        saved=self.web_wait(self.web_request('public_apply',form,True)['job'])
+        self.assertTrue(saved['ok'],saved)
+        zero_certificate=self.web_request('public')['data']['services'][0]['cert_id']
+        zero_kid='https://acme.zerossl.com/v2/DV90/account/fixture'
+        metadata(zeros,zero_kid)
+        eab=root/'zerossl-eab.json'
+        credentials=json.loads(eab.read_bytes())
+        eab.unlink()
+        expect('blocked','eab_profile_unavailable',certificate=zero_certificate)
+        profile='a'*32
+        put(eab,json.dumps({**credentials,'profile':profile}).encode())
+        old_leaf=account_leaf(accounts/'zerossl-production')
+        put(old_leaf/'account.key',other)
+        self.assertEqual(expect('requires_ca_account_proof',certificate=zero_certificate)['ca'],'zerossl')
+        selected_leaf=account_leaf(accounts/('zerossl-production-'+profile))
+        put(selected_leaf/'account.key',key)
+        put(selected_leaf/'ca.conf',f"ACCOUNT_URL='{zero_kid}'\n".encode())
+        expect('existing_binding_matches',certificate=zero_certificate)
+        self.assertFalse((STATE/'acme-fixture.json').exists())
+        self.verify_acme_account_confirmation(zero_certificate,zero_kid,jwk,snapshot,selected_leaf)
+        self.verify_unchanged()
+
+    def verify_acme_account_confirmation(self,certificate,kid,jwk,snapshot,leaf=None):
+        fixture=STATE/'acme-fixture.json'
+        enabled=STATE/'acme-account-proof'
+        mode=STATE/'acme-mode'
+        entered=STATE/'lookup-entered'
+        resume=STATE/'lookup-resume'
+        for path in (fixture,enabled,mode,entered,resume):
+            self.addCleanup(path.unlink,missing_ok=True)
+        enabled.touch()
+        command=['/usr/bin/homegate','acme-legacy-account-confirm',certificate]
+
+        def seed(observation='success',accounts=None):
+            mode.write_text(observation)
+            enrolled={kid:jwk} if accounts is None else accounts
+            fixture.write_text(json.dumps({'nonce':0,'nonces':[],'accounts':enrolled,'orders':{},'records':[],'events':[]}))
+            return enrolled
+
+        def check(code,stdout,stderr,expected,reason=None):
+            self.assertEqual(code,expected,stdout)
+            self.assertEqual(stderr,b'')
+            result=json.loads(stdout)
+            self.assertEqual((result['phase'],result['status'],result.get('reason')),
+                             ('acme-legacy-account-confirm','blocked' if expected else 'verified',reason),result)
+            self.assertEqual((result['ok'],result['ca_account_verified'],result['write_ready'],result['effect']),
+                             (not expected,not expected,False,'none'))
+            for private in (kid.encode(),jwk['x'].encode(),b'PRIVATE KEY',b'SECRET_SENTINEL',b'fixture-eab-id'):
+                self.assertNotIn(private,stdout)
+            self.assertFalse(set(result)&{'binding','kid','account_url','directory','jwk','signature'})
+
+        def check_fixture(enrolled,signatures,steps):
+            saved=json.loads(fixture.read_text())
+            self.assertEqual(saved.get('verified_jws',0),signatures)
+            self.assertEqual([event['method'] for event in saved['events']],steps)
+            self.assertEqual(saved['accounts'],enrolled)
+            self.assertEqual((saved['orders'],saved['records']),({},[]))
+
+        def expect(observation,exit_code,reason,signatures,steps,accounts=None):
+            before=snapshot()
+            enrolled=seed(observation,accounts)
+            p=subprocess.run(command,capture_output=True,timeout=15)
+            check(p.returncode,p.stdout,p.stderr,exit_code,reason)
+            check_fixture(enrolled,signatures,steps)
+            self.assertEqual(snapshot(),before)
+
+        lookup=['GET','HEAD','POST']
+        expect('success',0,None,1,lookup)
+        if leaf:
+            expect('lookup-eab',1,'ca_account_lookup_refused',1,lookup)
+            expect('lookup-bad-nonce',0,None,2,lookup+['POST'])
+            expect('lookup-repeat-nonce',1,'ca_nonce_retry_refused',2,lookup+['POST'])
+            expect('lookup-stale-nonce',1,'ca_nonce_retry_refused',1,lookup)
+            expect('lookup-invalid-nonce',1,'ca_nonce_unavailable',0,['GET','HEAD'])
+            expect('lookup-created',1,'ca_account_lookup_refused',1,lookup)
+            expect('lookup-redirect',1,'ca_account_lookup_refused',1,lookup)
+            expect('lookup-mismatch',1,'ca_account_url_mismatch',1,lookup)
+            expect('lookup-inactive',1,'ca_account_inactive',1,lookup)
+            expect('lookup-duplicate-location',1,'ca_response_invalid',1,lookup)
+            expect('lookup-duplicate-status',1,'ca_response_invalid',1,lookup)
+            expect('lookup-foreign',1,'ca_endpoint_refused',0,['GET'])
+            expect('lookup-dot-segment',1,'ca_endpoint_refused',0,['GET'])
+            expect('lookup-transport',1,'ca_transport_unavailable',0,['GET'])
+            expect('success',1,'ca_account_missing',1,lookup,{})
+            lock=Path('/var/run/homegate/frontend.lock')
+            with lock.open('rb') as f:
+                fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                expect('success',4,'configuration_busy',0,[])
+            for changed in (True,False):
+                enrolled=seed('lookup-wait')
+                target=leaf/'account.json'
+                with subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as client:
+                    try:
+                        deadline=time.monotonic()+5
+                        while not entered.exists() and client.poll() is None and time.monotonic()<deadline:time.sleep(.01)
+                        self.assertTrue(entered.exists())
+                        if changed:
+                            target.touch(mode=0o600)
+                            resume.touch()
+                            stdout,stderr=client.communicate(timeout=10)
+                            check(client.returncode,stdout,stderr,4,'local_state_changed')
+                        else:
+                            with lock.open('rb') as f:
+                                fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                                resume.touch()
+                                stdout,stderr=client.communicate(timeout=10)
+                                check(client.returncode,stdout,stderr,4,'configuration_busy')
+                    finally:
+                        resume.touch()
+                        if client.poll() is None:client.kill()
+                        target.unlink(missing_ok=True)
+                entered.unlink()
+                resume.unlink()
+                check_fixture(enrolled,1,lookup)
+        for path in (fixture,enabled,mode):
+            path.unlink()
+    def test_cli_acme_legacy_account_import(self):
+        session=self.acme_setup()
+        self.cfg('lifecycle_enable',session,consent='1')
+        self.disable_fixture_setsid()
+        root=Path('/etc/homegate/acme')
+        root.mkdir(mode=0o700,exist_ok=True)
+        accounts=root/'accounts'
+        accounts.mkdir(mode=0o700)
+        key=subprocess.check_output(['openssl','ecparam','-name','prime256v1','-genkey','-noout'],timeout=5)
+        der=subprocess.check_output(['openssl','pkey','-pubout','-outform','DER'],input=key,timeout=5)
+        b64=lambda data:base64.urlsafe_b64encode(data).rstrip(b'=').decode()
+        jwk={'crv':'P-256','kty':'EC','x':b64(der[-64:-32]),'y':b64(der[-32:])}
+        thumbprint=b64(hashlib.sha256(json.dumps(jwk,sort_keys=True,separators=(',',':')).encode()).digest())
+
+        def put(path,body):
+            path.touch(mode=0o600)
+            path.write_bytes(body)
+
+        configured=Path('/etc/config/homegate').read_bytes()
+        revision=Path('/etc/homegate/transactions/current').read_bytes()
+        put(root/'account.key',key)
+        scope=accounts/'letsencrypt-staging'
+        scope.mkdir(mode=0o700)
+        directory='https://acme-staging-v02.api.letsencrypt.org/directory'
+        put(scope/'account.conf',f"DEFAULT_ACME_SERVER='{directory}'\n".encode())
+        ca=scope/'ca'
+        ca.mkdir(mode=0o700)
+        (ca/'acme-staging-v02.api.letsencrypt.org').mkdir(mode=0o700)
+        leaf=ca/'acme-staging-v02.api.letsencrypt.org/directory'
+        leaf.mkdir(mode=0o700)
+        original=leaf.stat().st_ino
+        kid='https://acme-staging-v02.api.letsencrypt.org/account/old-fixture'
+        meta=accounts/(hashlib.sha256(directory.encode()).hexdigest()+'.json')
+        put(meta,json.dumps({'directory':directory,'kid':kid,'jwk_thumbprint':thumbprint}).encode())
+        hashline=base64.b64encode(hashlib.sha256(key).digest()).decode()
+        binding=f"ACCOUNT_URL='{kid}'\nCA_KEY_HASH='{hashline}'\n".encode()
+        (STATE/'acme-account-proof').touch()
+        mock=STATE/'acme-fixture.json'
+        mock.write_text(json.dumps({'nonce':0,'nonces':[],'accounts':{kid:jwk},'orders':{},'records':[],'events':[]}))
+        atomic=STATE/'libexec'/('homegate/components/account-rename' if bundled_install() else 'homegate-atomic/rename')
+        atomic.parent.mkdir(exist_ok=True)
+        atomic.write_text("""#!/usr/bin/python3
+from pathlib import Path
+import os,signal,subprocess,sys
+args=sys.argv[1:]
+result=subprocess.run(['/teststate/account-rename-real',*args]).returncode
+marker=Path('/teststate/interrupt-atomic')
+if not result and marker.exists():
+ mode=marker.read_text()
+ if ((mode=='intent' and args[2].endswith('/intent')) or
+     (mode=='publication' and args[1].endswith('/incoming')) or
+     (mode=='committed' and args[2].endswith('/committed')) or
+     (mode=='retired' and args[2].startswith('account-imports/retired/'))):
+  marker.unlink()
+  os.kill(os.getppid(),signal.SIGKILL)
+sys.exit(result)
+""")
+        atomic.chmod(0o755)
+        marker=STATE/'interrupt-atomic'
+        action='acme-legacy-account-import'
+        pending=root/'account-imports/letsencrypt-staging'
+        recovered='acme-legacy-account-recover'
+        def recover_after_exit():
+            deadline=time.monotonic()+3
+            while time.monotonic()<deadline:
+                p=subprocess.run(['/usr/bin/homegate',recovered,'--confirm'],capture_output=True,timeout=6)
+                out=json.loads(p.stdout)
+                if out.get('reason')!='configuration_busy':
+                    self.assertEqual(p.returncode,0,out)
+                    return out
+                time.sleep(.02)
+            self.fail('Account import worker retained the business locks')
+
+        self.assertFalse(self.cli(action,'cert_a',ok=False)['ok'])
+        self.assertEqual(json.loads(mock.read_bytes())['events'],[])
+
+        marker.write_text('intent')
+        self.assertEqual(self.cli(action,'cert_a','--confirm',ok=False)['reason'],'account_import_recovery_pending')
+        self.assertFalse(marker.exists())
+        self.assertEqual(recover_after_exit()['recovery']['rolled_back'],1)
+        self.assertEqual(leaf.stat().st_ino,original)
+        self.assertEqual(list(leaf.iterdir()),[])
+
+        marker.write_text('publication')
+        result=self.cli(action,'cert_a','--confirm',ok=False)
+        self.assertEqual(result['reason'],'account_import_recovery_pending',result)
+        self.assertFalse(marker.exists())
+        self.assertTrue(pending.is_dir())
+        self.assertEqual((leaf/'ca.conf').read_bytes(),binding)
+        self.assertNotEqual(leaf.stat().st_ino,original)
+        self.assertEqual(self.cli(action,'cert_a','--confirm',ok=False)['reason'],'account_import_recovery_pending')
+        gate=subprocess.run(['ash','-c','. /usr/libexec/homegate/project/core/prototype/homegate-acme-common.sh; hg_import_clear "$1"','ash','letsencrypt-staging'],timeout=5)
+        self.assertNotEqual(gate.returncode,0)
+        unrelated=subprocess.run(['ash','-c','. /usr/libexec/homegate/project/core/prototype/homegate-acme-common.sh; hg_import_clear "$1"','ash','letsencrypt-production'],timeout=5)
+        self.assertEqual(unrelated.returncode,0)
+        reset=subprocess.run(['/usr/sbin/lua','/usr/libexec/homegate/project/core/prototype/homegate-acme.lua','account-import-reset-check'],timeout=5)
+        self.assertNotEqual(reset.returncode,0)
+        put(leaf/'ca.conf',b'changed fixture')
+        self.assertEqual(self.cli(recovered,'--confirm',ok=False)['reason'],'account_import_recovery_pending')
+        self.assertEqual((leaf/'ca.conf').read_bytes(),b'changed fixture')
+        put(leaf/'ca.conf',binding)
+        marker.write_text('retired')
+        cut=subprocess.run(['/usr/bin/homegate',recovered,'--confirm'],capture_output=True,timeout=10)
+        self.assertNotEqual(cut.returncode,0)
+        self.assertFalse(marker.exists())
+        self.assertEqual(recover_after_exit()['recovery']['cleaned'],1)
+        self.assertFalse(pending.exists())
+        self.assertEqual(leaf.stat().st_ino,original)
+        self.assertEqual(list(leaf.iterdir()),[])
+
+        marker.write_text('committed')
+        self.assertEqual(self.cli(action,'cert_a','--confirm',ok=False)['reason'],'account_import_recovery_pending')
+        self.assertEqual(recover_after_exit()['recovery']['committed'],1)
+        self.assertFalse(pending.exists())
+        self.assertEqual(list((root/'account-imports/retired').iterdir()),[])
+        self.assertEqual(self.cli(recovered,'--confirm')['status'],'clear')
+        imported=leaf.stat().st_ino
+        self.assertEqual(self.cli(action,'cert_a','--confirm')['status'],'already_bound')
+        self.assertEqual(leaf.stat().st_ino,imported)
+        self.assertEqual((leaf/'account.key').read_bytes(),key)
+        self.assertEqual((leaf/'ca.conf').read_bytes(),binding)
+        self.assertEqual((root/'account.key').read_bytes(),key)
+        self.assertEqual(Path('/etc/config/homegate').read_bytes(),configured)
+        self.assertEqual(Path('/etc/homegate/transactions/current').read_bytes(),revision)
+        saved=json.loads(mock.read_bytes())
+        self.assertEqual(saved['accounts'],{kid:jwk})
+        self.assertEqual((saved['orders'],saved['records']),({},[]))
+        self.assertEqual(saved['verified_jws'],4)
+        (STATE/'acme-account-proof').unlink()
+        result=self.cli('cert-renew','cert_a')
+        self.assertEqual(result['state'],'issued')
+        signed=json.loads(mock.read_bytes())
+        self.assertEqual(signed['accounts'],{kid:jwk})
+        self.assertEqual(sum(event['method']=='POST' and event['path']=='/account' for event in signed['events']),4)
+
+        self.acme_config(session,'production')
+        production_directory='https://acme-v02.api.letsencrypt.org/directory'
+        production_kid='https://acme-v02.api.letsencrypt.org/account/production-fixture'
+        production_meta=accounts/(hashlib.sha256(production_directory.encode()).hexdigest()+'.json')
+        put(production_meta,json.dumps({'directory':production_directory,'kid':production_kid,'jwk_thumbprint':thumbprint}).encode())
+        (STATE/'acme-account-proof').touch()
+        signed['accounts'][production_kid]=jwk
+        mock.write_text(json.dumps(signed))
+        result=self.cli(action,'cert_a','--confirm')
+        self.assertEqual((result['status'],result['effect'],result['configuration_revision']),
+                         ('imported','applied',int(Path('/etc/homegate/transactions/current').read_bytes())))
+        installed=accounts/'letsencrypt-production/ca/acme.zerossl.com/v2/DV90'
+        self.assertEqual((installed/'account.key').read_bytes(),key)
+        self.assertEqual((installed/'ca.conf').read_bytes(),f"ACCOUNT_URL='{production_kid}'\nCA_KEY_HASH='{hashline}'\n".encode())
+        self.assertEqual((leaf/'ca.conf').read_bytes(),binding)
+        self.assertEqual(self.cli(recovered,'--confirm')['status'],'clear')
+        self.verify_unchanged()
+
     def test_cli_acme_unknown(self):
         s=self.acme_setup();(STATE/'acme-mode').write_text('dns-unknown');self.cfg('lifecycle_enable',s,consent='1')
         self.disable_fixture_setsid()
@@ -2408,7 +2897,7 @@ exec /usr/sbin/busybox flock "$@"
         # model. These dummy transport files are not SDK/IPK validation.
         parent=STATE/'transition-model';parent.mkdir()
         factory=(ROOT/'packaging/production/homegate.config').read_bytes()
-        for index in range(6):
+        for index in range(13):
             root=parent/str(index);root.mkdir();data=root/'data';data.mkdir(mode=0o700)
             keep=data/'credentials';keep.write_bytes(b'PRIVATE_DATA_SENTINEL');keep.chmod(0o600)
             for name in ['kit','config','run','info','jobs']:(root/name).mkdir(mode=0o700)
@@ -2422,47 +2911,88 @@ exec /usr/sbin/busybox flock "$@"
                 (root/'info'/ (name+'.control')).write_text('Package: '+name+'\nVersion: legacy\n')
                 for hook in ['prerm','postrm']:
                     path=root/'info'/(name+'.'+hook);body='#!/usr/sbin/ash\nrm -f '+str(keep)+'\n';path.write_text(body);path.chmod(0o755);hooks[path.name]=body
+            installed=''.join('Package: '+name+'\nStatus: install ok installed\n\n' for name in names)
+            dependency='Package: coreutils-stat\nStatus: install ok installed\n\n'
+            database=root/'status';database.write_text(installed+dependency)
+            (root/'info/coreutils-stat.list').write_text('/usr/bin/stat\n')
             opkg=root/'opkg';opkg.write_text('''#!/usr/bin/python3
 import sys,json
 from pathlib import Path
 r=Path(__file__).parent
-if sys.argv[1]=='remove':
+if sys.argv[1]=='print-architecture':
+ print('arch all 1')
+ if not (r/'wrong-target').exists():print('arch aarch64_cortex-a53 10')
+elif sys.argv[1]=='-f':
+ args=sys.argv[1:]
+ assert args[2]=='-o' and args[4]=='-t' and args[6:8]==['--noaction','install'] and len(args)==11
+ assert Path(args[1]).read_text()=='dest root /\\narch all 1\\narch aarch64_cortex-a53 10\\n'
+ projection=(Path(args[3])/'usr/lib/opkg/status').read_text()
+ assert 'Package: homegate\\n' not in projection and 'Package: luci-app-homegate\\n' not in projection
+ assert 'Package: luci-i18n-homegate-zh-cn\\n' not in projection
+ if 'Package: coreutils-stat\\n' not in projection:
+  print('Collected errors:\\n * missing coreutils-stat');sys.exit(4)
+ assert (Path(args[3])/'usr/lib/opkg/info/coreutils-stat.list').read_text()=='/usr/bin/stat\\n'
+ version=json.loads((r/'kit/receipt.json').read_text())['version']
+ for name in ('homegate-core','luci-app-homegate','luci-i18n-homegate-zh-cn'):
+  print('Installing '+name+' ('+version+') to root...')
+ if 'Status: install ok unpacked' in projection:print('Configuring coreutils-stat.')
+ if (r/'foreign-install-plan').exists():print('Installing foreign (1) to root...')
+elif sys.argv[1:3]==['--noaction','remove']:
+ for name in sys.argv[3:]:print('Removing package '+name+' from root...')
+ if (r/'unexpected-removal-plan').exists():print('Removing package foreign from root...')
+elif sys.argv[1]=='remove':
  if (r/'remove-fail').exists():sys.exit(4)
  import subprocess
  for name in sys.argv[2:]:
   for hook in ['prerm','postrm']:subprocess.run([str(r/'info'/(name+'.'+hook))],check=True)
   for p in (r/'info').glob(name+'.*'):p.unlink()
 else:
- version=json.loads((r/'kit/receipt.json').read_text())['version']
+ receipt=json.loads((r/'kit/receipt.json').read_text())
+ version=receipt['version']
  if (r/'stale-install').exists():version='1.3.0-r1'
- def control(name):return 'Package: '+name+'\\nVersion: '+version+'\\n'
+ architecture=receipt['architecture'] if not (r/'wrong-installed-arch').exists() else 'all'
+ def control(name):return 'Package: '+name+'\\nVersion: '+version+'\\nArchitecture: '+(architecture if name=='homegate-core' else 'all')+'\\n'
  (r/'info/luci-app-homegate.control').write_text(control('luci-app-homegate'))
  (r/'info/luci-app-homegate.postrm').write_text('NEW_UI_KEEP')
  if (r/'install-fail').exists():sys.exit(4)
  (r/'info/homegate-core.control').write_text(control('homegate-core'))
  (r/'info/luci-i18n-homegate-zh-cn.control').write_text(control('luci-i18n-homegate-zh-cn'))
- (r/'status').write_text('\\n'.join(control(name)+'Status: install ok installed\\n' for name in ['homegate-core','luci-app-homegate','luci-i18n-homegate-zh-cn']))
+ (r/'status').write_text('\\n'.join(control(name)+'Status: install user installed\\n' for name in ['homegate-core','luci-app-homegate','luci-i18n-homegate-zh-cn']))
  (r/'config/homegate').write_bytes((r/'kit/factory.config').read_bytes())
  (r/'config/homegate').chmod(0o600)
 ''');opkg.chmod(0o755)
             def mapped(raw):
-                pairs=[('/etc/.homegate-transition',str(root/'transition')),('/tmp/homegate-native-kit',str(root/'kit')),('/usr/lib/opkg/info',str(root/'info')),('/etc/homegate',str(data)),('/etc/config',str(root/'config')),('/var/run/homegate',str(root/'run')),('/usr/bin/homegate',str(old)),('/etc/init.d/homegate',str(init)),('/tmp/.homegate-purge-request',str(root/'purge')),('/tmp/homegate-frontend-jobs',str(root/'jobs'))]
+                pairs=[('/etc/.homegate-transition',str(root/'transition')),('/tmp/homegate-native-kit',str(root/'kit')),("local info='/usr/lib/opkg/info'",f"local info='{root/'info'}'"),(' /usr/lib/opkg/info',' '+str(root/'info')),('/etc/homegate',str(data)),('/etc/config',str(root/'config')),('/var/run/homegate',str(root/'run')),('/usr/bin/homegate',str(old)),('/etc/init.d/homegate',str(init)),('/tmp/.homegate-purge-request',str(root/'purge')),('/tmp/homegate-frontend-jobs',str(root/'jobs'))]
                 for n,(a,b) in enumerate(pairs):raw=raw.replace(a,'@@PATH_'+str(n)+'@@')
                 for n,(a,b) in enumerate(pairs):raw=raw.replace('@@PATH_'+str(n)+'@@',b)
-                return raw.replace('opkg remove ',str(opkg)+' remove ').replace('opkg install ',str(opkg)+' install ').replace('sha256sum opkg mkdir','sha256sum '+str(opkg)+' mkdir')
+                raw=raw.replace('database=/usr/lib/opkg/status','database='+str(database))
+                for command in ('-f','print-architecture','--noaction remove','remove','install'):
+                    raw=raw.replace('opkg '+command,str(opkg)+' '+command)
+                return raw.replace('sha256sum opkg mkdir','sha256sum '+str(opkg)+' mkdir')
             kit=root/'kit';driver=kit/'native-transition.sh';driver.write_text(mapped((ROOT/'packaging/production/native-transition.sh').read_text()));driver.chmod(0o600)
             (kit/'native-transition.lua').write_text(mapped((ROOT/'packaging/production/native-transition.lua').read_text()))
             (kit/'factory.config').write_bytes(factory)
             for name in ['homegate-core','luci-app-homegate','luci-i18n-homegate-zh-cn']:(kit/(name+'.ipk')).write_bytes(b'EXTERNAL_MODEL_TRANSPORT_ONLY')
             for path in kit.iterdir():path.chmod(0o600)
-            receipt={'format':'homegate-native-kit-v1','architecture':'all','version':'1.3.0-r'+(ROOT/'RELEASE').read_text().strip(),'sha256':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in kit.iterdir()}}
+            target=index>=6
+            receipt={'format':'homegate-native-kit-v1','architecture':'aarch64_cortex-a53' if target else 'all','version':'1.3.0-r'+(ROOT/'RELEASE').read_text().strip(),'sha256':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in kit.iterdir()}}
+            if target:
+                receipt.update(bundled_components=True,installed_files_sha256={f'usr/libexec/homegate/fixture/path-{n:03d}':'a'*64 for n in range(180)})
+                self.assertGreater(len(json.dumps(receipt)),16384)
             (kit/'receipt.json').write_text(json.dumps(receipt));(kit/'receipt.json').chmod(0o600)
             def call(action,ok=True):
                 p=subprocess.run(['/usr/sbin/ash',str(driver),action,'--confirm'],capture_output=True,timeout=12)
                 self.assertEqual(p.returncode==0,ok,(index,action,p.returncode,p.stdout,p.stderr[-250:]));return json.loads(p.stdout)
+            if index in (7,10,11):
+                if index==7:(root/'wrong-target').touch()
+                if index==10:database.write_text(installed)
+                if index==11:database.write_text(installed+dependency.replace('installed','unpacked'))
+                call('prepare',ok=False)
+                self.assertFalse((root/'transition').exists());self.assertTrue(old.is_file());self.assertEqual(source.stat().st_ino,inode)
+                continue
             d=call('prepare');self.assertTrue(d['prepared']);self.assertFalse(old.exists());self.assertFalse(source.exists());self.assertEqual(keep.read_bytes(),b'PRIVATE_DATA_SENTINEL')
             self.assertEqual((root/'transition/source.config').stat().st_ino,inode)
-            if index==0:
+            if index in (0,6):
                 d=call('install');self.assertTrue(d['packages_replaced']);self.assertTrue(d['activation_pending']);self.assertFalse(d['runtime_authority_granted'])
             elif index==1:
                 call('recover');self.assertTrue(old.exists());self.assertEqual(old.stat().st_mode&0o777,0o755)
@@ -2475,10 +3005,23 @@ else:
             elif index==4:
                 source.write_bytes(b'FOREIGN_REPLACEMENT');source.chmod(0o600);call('install',ok=False);call('recover',ok=False)
                 self.assertEqual(source.read_bytes(),b'FOREIGN_REPLACEMENT');self.assertEqual((root/'transition/source.config').stat().st_ino,inode)
-            else:
+            elif index==5:
                 (root/'stale-install').touch();call('install',ok=False)
                 self.assertTrue((root/'transition/hold').exists());self.assertTrue((root/'transition/source.config').exists())
                 call('recover');self.assertEqual(source.stat().st_ino,inode)
+            elif index==8:
+                (root/'wrong-installed-arch').touch();call('install',ok=False)
+                self.assertTrue((root/'transition/hold').exists());self.assertTrue((root/'transition/source.config').exists())
+                call('recover');self.assertEqual(source.stat().st_ino,inode)
+            elif index==9:
+                (root/'unexpected-removal-plan').touch();call('install',ok=False)
+                self.assertTrue((root/'info/homegate.control').is_file())
+                call('recover');self.assertTrue(old.is_file());self.assertEqual(source.stat().st_ino,inode)
+            else:
+                (root/'foreign-install-plan').touch();call('install',ok=False)
+                self.assertEqual((root/'transition/state').read_text().splitlines()[1],'prepared')
+                self.assertTrue(all((root/'info'/(name+'.control')).is_file() for name in names))
+                call('recover');self.assertTrue(old.is_file());self.assertEqual(source.stat().st_ino,inode)
             self.assertEqual(keep.read_bytes(),b'PRIVATE_DATA_SENTINEL')
             if index<4:self.assertEqual(source.stat().st_ino,inode);self.assertEqual(source.read_bytes(),b'PRIVATE_LEGACY_CONFIGURATION\n')
         self.verify_unchanged()
@@ -2948,6 +3491,14 @@ os.execv('/fixture-host-bin/curl',['curl',*args])
                 stop.touch()
                 failure=finished(submit(offer))
                 self.assertEqual((failure['state'],failure['reason']),('recovery','package_install'),failure)
+                code, _, overview = self.cgi(BASE+'/overview', cookie=sid)
+                self.assertEqual(code, 200)
+                self.assertIn((BASE+'/maintenance#hg-package-recovery').encode(), overview)
+                code, _, maintenance = self.cgi(BASE+'/maintenance', cookie=sid)
+                self.assertEqual(code, 200)
+                self.assertIn(b'id="hg-package-recovery"', maintenance)
+                self.assertIn(target.encode(), maintenance)
+                self.assertNotIn(b'id="hg-recover-application"', maintenance)
                 refused=self.web_wait(submit(offer))
                 self.assertEqual(refused['update_reason'],'recovery')
                 self.assertEqual(installed_path.read_bytes(),original_release)
@@ -2957,6 +3508,9 @@ os.execv('/fixture-host-bin/curl',['curl',*args])
                 checkpoint.mkdir(mode=0o700)
                 (checkpoint/'upgrade-log-verified').touch(mode=0o600)
                 self.assertEqual(fetch('api/update_result')['state'],'success')
+                code, _, maintenance = self.cgi(BASE+'/maintenance', cookie=sid)
+                self.assertEqual(code, 200)
+                self.assertNotIn(b'id="hg-package-recovery"', maintenance)
             finally:
                 installed_path.write_bytes(original_release)
                 pub.unlink(missing_ok=True)
@@ -4324,7 +4878,7 @@ def main():
     global NGINX,FIXTURE,PROXY,INSTALLED,WOL,WOL_FIXTURE,ACTIONS
     groups=['migration','backup','rollback','recovery','cold_config_recovery','security','diagnostics',
             'daemon','daemon_ddns','daemon_source','daemon_security','daemon_web','daemon_acme','daemon_acme_unknown',
-            'daemon_proxy','daemon_idle_firewall','daemon_management','package_source','cli_compat','cli_acme','cli_ca_logs','cli_acme_unknown','cli_acme_all',
+            'daemon_proxy','daemon_idle_firewall','daemon_management','package_source','cli_compat','cli_acme','cli_ca_logs','cli_acme_unknown','cli_acme_all','cli_acme_legacy_account_preflight','cli_acme_legacy_account_import',
             'transition_source','transition_identity','web_forms','web_http','web_online_update','web_security','web_public','web_certificate',
             'web_acme','web_unknown','web_admission','web_apply','web_save_then_disable','cert_adopt','cert_ownership',
             'cli_arity','web_owner_refusal','cert_purge_resume','web_reapply','web_apply_ddns','web_apply_proxy',
@@ -4359,7 +4913,8 @@ def main():
         def state_setup(s):
             setup_state(s,bin_ubus=group in ('web_maintenance_actions','web_reset_diagnostic','web_apply','web_save_then_disable','cli_compat')+FIRMWARE_JOB_GROUPS,
                         switchable_setsid=group in ('cli_compat','cli_actions','web_reset_diagnostic')+FIRMWARE_JOB_GROUPS,
-                        cold_config=group=='cold_config_recovery',management_dns=group=='daemon_management')
+                        cold_config=group=='cold_config_recovery',management_dns=group=='daemon_management',
+                        account_import=group=='cli_acme_legacy_account_import')
         result=rpc.isolated(rpc.WORK,guest_script=Path(__file__).resolve(),guest_timeout={'daemon_maintenance':190,'web_certificate_environment':190,'web_apply_proxy':130,'web_acme':120,'web_region_preflight':240,'web_region_after_start':240,'web_reset_running':160}.get(group,90),
           extra_ro=((luci.HTTP,luci.LUA,NGINX,FIXTURE) if PROXY else (luci.HTTP,luci.LUA))+((INSTALLED,) if INSTALLED else ())+((WOL,WOL_FIXTURE) if ACTIONS else ()),
           extra_mounts=lambda s:(((s/'luci-library',luci.LUA/'prefix/lib/lua/luci'),) if INSTALLED else ())+((Path('/etc/ssl'),'/etc/ssl'),(Path('/usr/bin'),'/fixture-host-bin'),(s/'usr-bin','/usr/bin'),(s/'controllers',luci.LUA/'prefix/lib/lua/luci/controller'),(s/'models',luci.LUA/'prefix/lib/lua/luci/model'),(s/'libexec','/usr/libexec'),(s/'tools','/usr/sbin'),(s/'curl-fixture','/usr/bin/curl'))+(((s/'i18n',luci.LUA/'prefix/lib/lua/luci/i18n'),) if INSTALLED else ())+(((s/'wol-sys-net','/sys/class/net'),) if ACTIONS else ())+(((s/'boot-id','/proc/sys/kernel/random/boot_id'),) if group=='cold_config_recovery' else ()),

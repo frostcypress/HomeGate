@@ -17,14 +17,34 @@ have_tool() {
 fail() { printf '{"api_version":1,"ok":false,"phase":"legacy-package-transition","recovery_retained":true,"error":"Transition incomplete; retained configuration and hooks require recovery"}\n';exit "${1:-7}"; }
 dir() { [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u:%a' "$1")" = 0:700 ]; }
 file() { [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u:%a:%h' "$1")" = 0:600:1 ] && [ "$(stat -c %s "$1")" -le 65536 ]; }
+candidate_install_preflight() (
+ probe=$(mktemp -d /tmp/homegate-transition-plan.XXXXXX) || exit 1
+ trap 'rm -rf "$probe"' 0
+ mkdir -p "$probe/root/usr/lib/opkg/info" "$probe/root/tmp" "$probe/tmp" || exit 1
+ database=/usr/lib/opkg/status
+ before=$(sha256sum < "$database") || exit 1
+ lua "$codec" install-projection "$probe/root/usr/lib/opkg/info" > "$probe/root/usr/lib/opkg/status" || exit 1
+ printf 'dest root /\n%s\n' "$architectures" > "$probe/opkg.conf" || exit 1
+ if ! plan=$(opkg -f "$probe/opkg.conf" -o "$probe/root" -t "$probe/tmp" --noaction install \
+     "$kit/homegate-core.ipk" "$kit/luci-app-homegate.ipk" "$kit/luci-i18n-homegate-zh-cn.ipk" 2>&1) ||
+    ! printf '%s\n' "$plan" | lua "$codec" install-plan;then
+  printf '%s\n' "$plan" >&2
+  exit 1
+ fi
+ after=$(sha256sum < "$database") || exit 1
+ [ "$before" = "$after" ]
+)
 [ "$(id -u)" = 0 ] && [ "$#" = 2 ] && [ "$2" = --confirm ] || fail 2
 action=$1;case "$action" in prepare|install|recover) ;;*) fail 2;;esac
-for tool in stat fsync flock lua sha256sum opkg mkdir mv rm sleep cat;do
+for tool in stat fsync flock lua sha256sum opkg mkdir mktemp mv rm sleep cat;do
  have_tool "$tool" || { printf 'HomeGate transition prerequisite missing: %s\n' "$tool" >&2;fail; }
 done
 dir "$kit" && file "$codec" && file "$kit/receipt.json" || fail
-checks=$(lua "$codec" kit) || fail;printf '%s\n' "$checks" | sha256sum -c - >/dev/null 2>&1 || fail
+architectures=$(opkg print-architecture) || fail
+checks=$(lua "$codec" kit "$architectures") || fail
+printf '%s\n' "$checks" | sha256sum -c - >/dev/null 2>&1 || fail
 [ -d /etc/homegate ] && [ ! -L /etc/homegate ] && [ "$(stat -c %u /etc/homegate)" = 0 ] || fail
+if [ "$action" = prepare ];then candidate_install_preflight || fail 4;fi
 if [ ! -e "$root" ] && [ ! -L "$root" ];then [ "$action" = prepare ] && mkdir "$root" || fail;fi
 dir "$root" || fail
 if [ ! -e "$root/lock" ] && [ ! -L "$root/lock" ];then (set -C;: > "$root/lock") || fail;fi
@@ -84,6 +104,9 @@ lua "$codec" old-quiet && lua "$codec" hooks-check || fail 4
 [ ! -e /etc/config/homegate ] && [ ! -L /etc/config/homegate ] || fail 4
 installed=$(lua "$codec" installed) || fail;[ -n "$installed" ] || fail
 set --;for name in $installed;do case "$name" in homegate|luci-app-homegate|luci-i18n-homegate-zh-cn) set -- "$@" "$name";;*) fail;;esac;done
+plan=$(opkg --noaction remove "$@" 2>&1) || fail 4
+printf '%s\n' "$plan" | lua "$codec" remove-plan "$@" || fail 4
+candidate_install_preflight || fail 4
 phase=removing;save
 # Only these explicitly snapshotted product packages; no dependent force-remove.
 opkg remove "$@" >/dev/null 2>&1 || fail 4

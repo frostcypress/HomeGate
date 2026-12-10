@@ -64,19 +64,54 @@ if [ "$action" = plan-certificates ];then
  plan=$(lua "$codec" plan "$binding") || fail
  printf '%s\n' "$plan" | lua "$codec" field certificates;exit $?
 fi
-live=false
-if exists "$lock";then
- private_dir "$run" && private_file "$lock" 0 || fail
- exec 8>>"$lock";bound 8 "$lock" || fail
- if ! flock -n 8;then live=true;fi
- exec 8>&-
+observe_owner() {
+ live=false
+ if exists "$lock";then
+  private_dir "$run" && private_file "$lock" 0 || fail
+  exec 8>>"$lock";bound 8 "$lock" || fail
+  if ! flock -n 8;then live=true;fi
+  exec 8>&-
+ fi
+}
+if [ "$action" = status ] || [ "$action" = check ];then
+ stage=status-configuration
+ private_dir "$run" && private_dir "$store" || fail
+ for attempt in 1 2 3;do
+  service_locks;result=$?
+  case "$result" in 0) break;;3) ;;*) fail;;esac
+  if [ "$attempt" = 3 ];then
+   # Keep configuration unknown even if the independent owner sample succeeds.
+   observation=$(
+    ! exists "$run/native-service.stop" || exit 3
+    observe_owner
+    lua "$codec" overview-status "$live" || exit $?
+    ! exists "$run/native-service.stop"
+   ) || observation=
+   printf '%s' "$observation" | lua "$codec" status-busy
+   exit $?
+  fi
+  sleep 1 || fail
+ done
+ # Read both reports while holding the same locks, then sample the owner.
+ config=$(ash "$dir/homegate-health-read.sh" configuration-report-held 9>&-) || fail
+ stage=status-intent
+ intent=$(ash "$dir/homegate-startup-active.sh" status 9>&-) || fail
+ stage=status-observation
+ observe_owner
+ report=$(printf '%s\n' "$config" | lua "$codec" status "$intent" "$live" "$action" 6>&- 7>&-);result=$?
+ [ -n "$report" ] || fail
+ printf '%s\n' "$report";exit "$result"
 fi
+observe_owner
 quiet() {
- local item code
+ local item code ddns_report
  for item in homegate-access-region.sh homegate-proxy.sh homegate-acme-schedule.sh;do component "$item" quiescent >/dev/null || return 1;done
- component homegate-ddns-schedule.sh quiescent "${1:-}" >/dev/null || {
+ ddns_report=$(component homegate-ddns-schedule.sh quiescent "${1:-}") || {
   code=$?
   [ "${1:-}" = --startup-read ] && [ "$code" = 8 ] && return 8
+  case "$code:$ddns_report" in
+   4:*'"phase":"ddns-quiescent","failure_step":"dns-recovery-required"'*) stage=dns-recovery-required;;
+  esac
   return 1
  }
  # The certificate helper's quiescent contract checks persistent ACME jobs too.
@@ -102,17 +137,6 @@ if [ "$action" = receipt ];then
 fi
 if [ "$action" = overview-status ];then
  exec lua "$codec" overview-status "$live"
-fi
-if [ "$action" = status ] || [ "$action" = check ];then
- stage=status-configuration
- config=$(ash "$dir/homegate-health-read.sh" configuration-report 9>&-) || fail
- # The native receipt and process identity supply the runtime observation.
- stage=status-intent
- intent=$(ash "$dir/homegate-startup-active.sh" status 9>&-) || fail
- stage=status-observation
- report=$(printf '%s\n' "$config" | lua "$codec" status "$intent" "$live" "$action");result=$?
- [ -n "$report" ] || fail
- printf '%s\n' "$report";exit "$result"
 fi
 if [ "$action" = owner-state ];then
  printf '%s\n' "$live"

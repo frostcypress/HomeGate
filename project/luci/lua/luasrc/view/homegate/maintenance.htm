@@ -6,6 +6,30 @@
 <div id="hg-maintenance-result" class="hg-notice hg-operation-status" role="status" aria-live="polite" hidden="hidden"></div>
 <div class="hg-notice hg-notice-pending" id="hg-maintenance-dirty" style="display:none"><%:Changes are not saved yet.%></div>
 
+<div class="cbi-section hg-section" id="hg-package-versions">
+  <h3><%:Software Packages%></h3>
+  <% if packages.version_state == 'mixed' then %>
+  <p id="hg-package-version-mixed" class="hg-notice"><%:The HomeGate packages have different versions.%></p>
+  <% elseif packages.version_state == 'incomplete' then %>
+  <p id="hg-package-version-incomplete" class="hg-notice"><%:At least one HomeGate package is missing or its version could not be read.%></p>
+  <% end %>
+  <div class="hg-status-fields">
+    <div class="hg-status-row"><div class="hg-status-label">homegate-core</div><div class="hg-status-value" id="hg-package-core-version"><%=pcdata(packages.core or '-')%></div></div>
+    <div class="hg-status-row"><div class="hg-status-label">luci-app-homegate</div><div class="hg-status-value" id="hg-package-luci-version"><%=pcdata(packages.luci or '-')%></div></div>
+    <div class="hg-status-row"><div class="hg-status-label">luci-i18n-homegate-zh-cn</div><div class="hg-status-value" id="hg-package-i18n-version"><%=pcdata(packages.i18n or '-')%></div></div>
+  </div>
+  <% if package_upgrade and package_upgrade.state == 'recovery' then %>
+  <div class="hg-notice" id="hg-package-recovery">
+    <h4><%:Package upgrade recovery%></h4>
+    <% if package_upgrade.target then %><p><%:Target version%> <%=pcdata(package_upgrade.target)%></p><% end %>
+    <p><%:Review the maintenance log and keep the upgrade checkpoint. Resume with the same verified three-package archive and follow its migration instructions.%></p>
+    <p><a href="#hg-maintenance-log"><%:Runtime Logs%></a></p>
+  </div>
+  <% elseif packages.version_state == 'mixed' or packages.version_state == 'incomplete' then %>
+  <p id="hg-package-recovery-guidance"><%:If a package upgrade was interrupted, check the maintenance log and keep the original update archive and checkpoint.%> <a href="#hg-maintenance-log"><%:Runtime Logs%></a></p>
+  <% end %>
+</div>
+
 <div class="hg-maintenance-log-card">
 <form method="post" action="<%=url('admin/services/homegate/maintenance_apply')%>" id="homegate-maintenance-form">
 <input type="hidden" name="mode" value="apply" />

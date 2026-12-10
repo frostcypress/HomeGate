@@ -11,9 +11,12 @@
   </div>
   <div class="hg-status-fields">
     <div class="hg-status-row"><div class="hg-status-label">HomeGate</div><div class="hg-status-value" id="hg_service"><%:Loading...%></div></div>
-    <div class="hg-status-row"><div class="hg-status-label"><%:Version Information%></div><div class="hg-status-value"><span id="hg-installed-version"><%=pcdata(packages.product or '-')%></span>
+    <div class="hg-status-row"><div class="hg-status-label"><%:Version Information%></div><div class="hg-status-value hg-version-info"><span id="hg-installed-version"><%=pcdata(packages.product or '-')%></span>
       <% if update_check_enabled then %>
       <button class="hg-update-indicator" id="hg-update-indicator" type="button" data-state="unknown" aria-haspopup="dialog"><%:No update info%></button>
+      <% end %>
+      <% if packages.version_state == 'mixed' or packages.version_state == 'incomplete' then %>
+      <a id="hg-package-version-warning" href="<%=url('admin/services/homegate/maintenance')%>#hg-package-versions"><%:Package versions require verification%></a>
       <% end %>
     </div></div>
     <div class="hg-status-row"><div class="hg-status-label"><%:System Architecture%></div><div class="hg-status-value"><%=pcdata(packages.arch or '-')%></div></div>
@@ -64,7 +67,8 @@
 </script>
 <% if update_check_enabled then %>
 <style>
-.hg-update-indicator { display:inline-block; margin-inline-start:.35em; padding:0 4px; border:1px solid currentColor; border-radius:1em; background:#eee; color:#555; font:inherit; font-size:11px; line-height:16px; vertical-align:middle; white-space:nowrap; cursor:pointer; }
+.hg-version-info { display:flex; align-items:center; flex-wrap:wrap; gap:.35em; }
+.hg-update-indicator { flex:none; padding:0 4px; border:1px solid currentColor; border-radius:1em; background:#eee; color:#555; font:inherit; font-size:11px; line-height:16px; white-space:nowrap; cursor:pointer; }
 .hg-update-indicator[data-state="latest"] { background:#e5f5eb; color:#176238; }
 .hg-update-indicator[data-state="available"] { background:#fff3d6; color:#805400; }
 .hg-update-indicator[data-state="error"] { background:#fbe7e7; color:#9b2929; }
@@ -88,6 +92,7 @@
     </div>
     <p id="hg-update-offline-status" role="status" hidden="hidden"></p>
     <p id="hg-update-install-status" role="status" hidden="hidden"></p>
+    <p id="hg-update-recovery-link" hidden="hidden"><a href="<%=url('admin/services/homegate/maintenance')%>#hg-package-recovery"><%:Review package upgrade recovery%></a></p>
     <input id="hg-update-offline-file" type="file" accept=".tar" hidden="hidden" />
     <div class="hg-modal-actions hg-modal-actions-compact">
       <div class="hg-update-buttons">
@@ -174,6 +179,7 @@
     }
     installStatus.textContent = message;
     installStatus.hidden = !message || offline && !active(state);
+    document.getElementById('hg-update-recovery-link').hidden = state !== 'recovery';
     installButton.hidden = !canInstall;
     var busy = submitting || active(state);
     installButton.disabled = !canInstall || busy || operation === null || checking || uploading;

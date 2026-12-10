@@ -95,7 +95,7 @@ end
     curl.write_text("""#!/usr/bin/python3
 import sys,json,time,re,os
 from pathlib import Path
-if Path('/teststate/acme-enabled').exists():os.execv('/usr/bin/python3',['python3','/teststate/acme-fixture.py',*sys.argv[1:]])
+if Path('/teststate/acme-enabled').exists() or Path('/teststate/acme-account-proof').exists():os.execv('/usr/bin/python3',['python3','/teststate/acme-fixture.py',*sys.argv[1:]])
 p=Path(sys.argv[sys.argv.index('--config')+1]);raw=p.read_text()
 with open('/teststate/provider-calls','a') as log:log.write('read\\n')
 if Path('/teststate/require-imported-secret').exists():

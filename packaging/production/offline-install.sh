@@ -20,6 +20,7 @@ checkpoint_source=
 upgrade_from=
 upgrade_stage=precheck
 resume_mixed=false
+resume_legacy=false
 
 fail() {
     printf 'homegate_offline_failed=%s\n' "$1" >&2
@@ -87,7 +88,7 @@ cleanup() {
     if [ "$status" -ne 0 ] && [ -n "$upgrade_from" ] && [ -n "$upgrade_stage" ]; then
         write_upgrade_log failed "$upgrade_stage" || :
     fi
-    rm -f "$work/architectures" "$work/opkg.conf" "$work/installed" "$work/plan" "$work/package-status" || :
+    rm -f "$work/architectures" "$work/opkg.conf" "$work/installed" "$work/plan" "$work/package-status" "$work/resume.sha256" || :
     rmdir "$work/empty-conf" "$work/empty-lists" "$work" 2>/dev/null || :
     exit "$status"
 }
@@ -206,10 +207,15 @@ observe_with_retry() {
 }
 
 wait_for_service_stop() {
+    local remaining=60 owner
     /usr/bin/homegate service-stop --confirm >/dev/null || fail service_stop_request
-    remaining=60
     until /usr/bin/homegate service-quiescent >/dev/null; do
         [ "$remaining" -gt 0 ] || fail service_stop_timeout
+        # The coordinator may exit before a component accepts the stop request.
+        # Let the existing orphan cleanup retry only after the owner is gone.
+        if owner=$(ash /usr/libexec/homegate/native-service.sh owner-state 2>/dev/null) && [ "$owner" = false ]; then
+            /usr/bin/homegate service-stop --confirm >/dev/null 2>&1 || :
+        fi
         sleep 1
         remaining=$((remaining - 1))
     done
@@ -265,9 +271,26 @@ checked_checkpoint() {
         (cd "$checkpoint" && sha256sum -c SHA256SUMS >/dev/null) &&
         sha256sum -c "$checkpoint/live.sha256" >/dev/null
 }
+check_resumed_payload() {
+    case "$1" in
+        "$core") cat > "$work/resume.sha256" <<'HOMEGATE_CORE_SHA256SUMS' || return 1
+@CORE_SHA256SUMS@
+HOMEGATE_CORE_SHA256SUMS
+            ;;
+        "$web") cat > "$work/resume.sha256" <<'HOMEGATE_WEB_SHA256SUMS' || return 1
+@WEB_SHA256SUMS@
+HOMEGATE_WEB_SHA256SUMS
+            ;;
+        *) return 1;;
+    esac
+    [ -s "$work/resume.sha256" ] &&
+        (cd / && while read -r digest path; do
+            [ -f "$path" ] && [ ! -L "$path" ] || exit 1
+        done < "$work/resume.sha256" && sha256sum -c "$work/resume.sha256" >/dev/null)
+}
 verify_mixed_resume() {
+    local name detected prior actual revision live_hashes
     find_checkpoint
-    case "$checkpoint_source" in 1.3.0-r240|1.3.0-r265) fail mixed_homegate_versions;;esac
     checked_checkpoint || fail checkpoint
     prior=$(cat "$checkpoint/observed")
     case "$prior" in [01]:[01]) ;;*) fail unknown_previous_state;;esac
@@ -276,6 +299,19 @@ verify_mixed_resume() {
         case "$detected" in "$checkpoint_source"|"$version") ;;*) fail mixed_homegate_versions;;esac
         package_fully_installed "$name" "$detected" || fail mixed_package_unconfigured
     done
+    case "$checkpoint_source" in
+        1.3.0-r240|1.3.0-r265)
+            # Core must be complete before its runtime checks or a dependent write.
+            # Translation depends on both packages and is last in the install plan.
+            [ "$(installed "$core")" = "$version" ] &&
+                [ "$(installed "$language")" = "$checkpoint_source" ] || fail mixed_homegate_versions
+            check_resumed_payload "$core" || fail "mixed_installed_payload:$core"
+            if [ "$(installed "$web")" = "$version" ]; then
+                check_resumed_payload "$web" || fail "mixed_installed_payload:$web"
+            fi
+            resume_legacy=true
+            ;;
+    esac
     actual=$(observe_with_retry) || fail unknown_runtime_state
     [ "$actual" = "${prior%%:*}:0" ] || fail mixed_runtime_not_stopped
     revision=$(config_state) || fail configuration_recovery_required
@@ -288,6 +324,7 @@ check_expected_packages() {
     read_packages
     for name in "$core" "$web" "$language"; do
         [ "$(installed "$name")" = "$version" ] || fail "package_version:$name"
+        package_fully_installed "$name" "$version" || fail "package_unconfigured:$name"
     done
     (cd / && sha256sum -c "$bundle/installed-SHA256SUMS" >/dev/null) || fail installed_payload
     report=$(/usr/libexec/homegate/components/nginx -v 2>&1) || fail nginx_execution
@@ -353,6 +390,29 @@ finish_migration() {
     printf 'homegate_offline_mode=%s\nhomegate_offline_verified=true\n' "$mode"
 }
 
+check_fresh_legacy_component() {
+    local path="$1" file="$1/$2" installed_path="$3" entry owners digest actual
+    [ -e "$path" ] || [ -L "$path" ] || return 0
+    [ -d "$path" ] && [ ! -L "$path" ] && [ "$(stat -c '%u:%a' "$path")" = 0:755 ] ||
+        fail "existing_homegate_state:$path"
+    for entry in "$path"/* "$path"/.[!.]* "$path"/..?*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        [ "$entry" = "$file" ] || fail "existing_homegate_state:$path"
+    done
+    [ -e "$file" ] || [ -L "$file" ] || return 0
+    # These retired paths do not overlap the current payload. Leave verified remnants in place.
+    [ -f "$file" ] && [ ! -L "$file" ] &&
+        [ "$(stat -c '%u:%a:%h' "$file")" = 0:755:1 ] || fail "existing_homegate_state:$path"
+    owners=$(pkg search "$file") || fail "existing_homegate_state:$path"
+    [ -z "$owners" ] || fail "existing_homegate_state:$path"
+    digest=$(awk -v name="$installed_path" '
+        $2 == name { count++; if (NF == 2 && length($1) == 64 && $1 !~ /[^0-9a-f]/) digest=$1 }
+        END { if (count != 1 || digest == "") exit 1; print digest }
+    ' "$bundle/installed-SHA256SUMS") || fail "existing_homegate_state:$path"
+    actual=$(sha256sum "$file") || fail "existing_homegate_state:$path"
+    [ "${actual%% *}" = "$digest" ] || fail "existing_homegate_state:$path"
+}
+
 read_packages
 starting_versions=$(homegate_versions) || fail package_query
 [ -z "$(installed homegate)" ] && [ -z "$(installed homegate-engineering-core)" ] || fail unsupported_other_homegate
@@ -361,10 +421,11 @@ if [ "$mode" = fresh ]; then
     for name in "$core" "$web" "$language" homegate-nginx homegate-wol; do
         [ -z "$(installed "$name")" ] || fail "already_installed:$name"
     done
-    for path in /etc/homegate /etc/config/homegate /etc/.homegate-transition \
-        /usr/libexec/homegate-nginx /usr/libexec/homegate-wol; do
+    for path in /etc/homegate /etc/config/homegate /etc/.homegate-transition; do
         [ ! -e "$path" ] && [ ! -L "$path" ] || fail "existing_homegate_state:$path"
     done
+    check_fresh_legacy_component /usr/libexec/homegate-nginx nginx usr/libexec/homegate/components/nginx
+    check_fresh_legacy_component /usr/libexec/homegate-wol send usr/libexec/homegate/components/wol-send
     path=/usr/libexec/homegate
     if [ -e "$path" ] || [ -L "$path" ]; then
         # opkg may leave empty payload directories after removing every file.
@@ -397,7 +458,12 @@ else
         *) fail unknown_legacy_component_versions;;
     esac
     if [ "$resume_mixed" = true ];then
-        [ -z "$nginx$wol" ] || fail unexpected_legacy_components
+        if [ "$resume_legacy" = true ]; then
+            [ -z "$nginx" ] || package_fully_installed homegate-nginx "$nginx" || fail mixed_package_unconfigured
+            [ -z "$wol" ] || package_fully_installed homegate-wol "$wol" || fail mixed_package_unconfigured
+        else
+            [ -z "$nginx$wol" ] || fail unexpected_legacy_components
+        fi
     elif [ "$current" = "$version" ]; then
         upgrade_stage=verify
         find_checkpoint
@@ -428,11 +494,16 @@ done
 if ! pkg --noaction install "$@" > "$work/plan" 2>&1; then
     cat "$work/plan"; fail install_preflight
 fi
-awk -v mode="$mode" -v from="$upgrade_from" -v to="$version" -v planned="$planned" -v resume="$resume_mixed" '
+awk -v mode="$mode" -v from="$upgrade_from" -v to="$version" -v planned="$planned" \
+    -v resume="$resume_mixed" -v legacy="$resume_legacy" '
     BEGIN {n=split(planned, names, " "); for(i=1;i<=n;i++) want[names[i]]=1}
     /^Installing / {if (mode!="fresh" || !($2 in want) || $3!=("(" to ")") || $4!="to" || $5!="root...") bad=1; seen[$2]=1}
     /^Upgrading / {if (mode!="migrate" || !($2 in want) || $3!="on" || $4!="root" || $5!="from" || $6!=from || $7!="to" || $8!=(to "...")) bad=1; seen[$2]=1}
     /^Removing package / {if (mode!="migrate" || resume=="true" || ($3!="homegate-nginx" && $3!="homegate-wol") || $4!="from" || $5!="root...") bad=1}
+    /^Configuring / && legacy=="true" {
+        name=$2
+        if (NF!=2 || !sub(/\.$/,"",name) || !(name in want)) bad=1
+    }
     /^(Downgrading|Collected errors:)/ {bad=1}
     END {for (item in want) if (!(item in seen)) bad=1; exit bad}
 ' "$work/plan" || { cat "$work/plan"; fail unexpected_install_plan; }
@@ -472,6 +543,9 @@ fi
 upgrade_stage=install
 read_packages
 [ "$(homegate_versions)" = "$starting_versions" ] || fail package_versions_changed
+if [ "$resume_legacy" = true ]; then
+    [ "$(installed homegate-nginx):$(installed homegate-wol)" = "$nginx:$wol" ] || fail package_versions_changed
+fi
 pkg install "$@" || fail package_install
 if [ "$mode" = migrate ]; then
     upgrade_stage=verify

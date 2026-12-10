@@ -28,6 +28,10 @@ case "$action" in
  network-resolve|recovery-status|dns-provider-catalog|acme-ca-catalog) [ "$#" = 0 ] || fail;exec ash "$dir/homegate-cli.sh" "$action";;
  dns-provider-status|dns-zones) [ "$#" = 1 ] && id "$1" || fail;exec ash "$dir/homegate-cli.sh" "$action" "$@";;
  dns-check-private|acme-ca-status) exec ash "$base/native-adapters.sh" "$action" "$@";;
+ acme-legacy-account-preflight) [ "$#" = 1 ] && id "$1" || fail 2;exec ash "$base/native-acme-account-preflight.sh" "$1";;
+ acme-legacy-account-confirm) [ "$#" = 1 ] && id "$1" || fail 2;exec ash "$base/native-acme-account-preflight.sh" "$1" --confirm-ca;;
+ acme-legacy-account-import) [ "$#" = 2 ] && id "$1" && [ "$2" = --confirm ] || fail 2;exec ash "$base/native-acme-account-preflight.sh" "$1" --import;;
+ acme-legacy-account-recover) [ "$#" = 1 ] && [ "$1" = --confirm ] || fail 2;exec ash "$base/native-acme-account-preflight.sh" recover --recover;;
  cert-renew) [ "$#" -le 1 ] || fail;if [ "$#" = 1 ];then id "$1" || fail;fi;exec ash "$base/native-adapters.sh" "$action" "$@";;
  access-validate-file) [ "$#" = 1 ] || fail;exec lua "$base/native-adapters.lua" access-file "$1";;
  log-events) [ "$#" -le 1 ] || fail;exec lua "$base/native-adapters.lua" log-events "$@";;

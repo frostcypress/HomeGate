@@ -70,11 +70,11 @@ function M.run(snapshot,account,revision,api)
     local function checked(r,detail)
         local record=M.record(c,r,api.plan,detail);if not record then invalid('invalid_record') end;return record
     end
-    local function scan()
+    local function scan(scoped_aaaa)
         local out,seen,total,rows,bytes={},{},nil,0,0
         for page=1,1000 do
             local request={Domain=c.zone,Offset=(page-1)*100,Limit=100,ErrorOnEmpty='no'}
-            if c.type=='TXT' then request.SubDomain=c.rr;request.RecordType=c.type end
+            if c.type=='TXT' or scoped_aaaa then request.SubDomain=c.rr;request.RecordType=c.type end
             local d,shape=api.fetch(request,'DescribeRecordList')
             if not shape or not shape.children.RecordList or shape.children.RecordList.kind~='array' or
                 not shape.children.RecordCountInfo or shape.children.RecordCountInfo.kind~='object' or
@@ -88,6 +88,8 @@ function M.run(snapshot,account,revision,api)
                 seen[r.RecordId]=true
                 if r.Name:lower()==c.rr and r.Type==c.type then
                     local record=checked(r);bytes=bytes+#api.encode(record)+32;if bytes>8388608 then invalid('state_limit') end;out[#out+1]=record
+                elseif scoped_aaaa then
+                    invalid('invalid_record')
                 end
             end
             rows=rows+#d.RecordList;if rows>total then return nil end
@@ -102,6 +104,15 @@ function M.run(snapshot,account,revision,api)
         if not records and c.type=='TXT' then records=scan() end
         if not records then invalid('pagination_changed') end
         return records
+    end
+    local function target_present(target_id,scoped_aaaa)
+        local records
+        if c.type=='AAAA' then records=scan(scoped_aaaa) else records=list() end
+        if not records then return nil end
+        for _,record in ipairs(records) do
+            if record.id==target_id then return true end
+        end
+        return false
     end
     local function detail(r)
         local doc=api.fetch({Domain=c.zone,RecordId=tonumber(r.id)},'DescribeRecord');local actual=checked(doc.RecordInfo,true)
@@ -141,7 +152,12 @@ function M.run(snapshot,account,revision,api)
     for position,r in ipairs(records) do if r.match then
         detail(r);c.target_id=r.id;c.position=position
         mutate('DeleteRecord',{Domain=c.zone,RecordId=tonumber(r.id)})
-        for _,remaining in ipairs(list()) do if remaining.id==r.id then invalid('invalid_receipt') end end
+        -- A complete scan must exclude the original ID before counting a deletion.
+        -- After a successful AAAA delete, narrow one rescan to the frozen host and type.
+        local still_present=target_present(r.id)
+        if c.type=='AAAA' and still_present~=false then still_present=target_present(r.id,true) end
+        if still_present==nil then invalid('pagination_changed') end
+        if still_present then invalid('invalid_receipt') end
         api.state.affected=api.state.affected+1
     end end
     return finish(api.state.affected>0 and 'deleted' or 'unchanged')

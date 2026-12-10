@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline installed-provider triage for exactly three native IPKs + two components.
+"""Offline installed-provider triage for three native IPKs and their components.
 
 Never downloads, installs, removes, updates or replaces a provider. Even a closed
 dependency plan is not migration, ABI, function or release acceptance.
@@ -10,6 +10,7 @@ import argparse,hashlib,importlib.util,io,json,re,subprocess,tarfile,tempfile
 LIMIT=4*1024*1024
 PRODUCTS={'homegate-core','luci-app-homegate','luci-i18n-homegate-zh-cn'}
 COMPONENTS={'homegate-nginx','homegate-wol'}
+ATOMIC_COMPONENT='homegate-atomic'
 FIELDS={'Package','Version','Status','Architecture','Provides','Depends','Conflicts'}
 TOOLS={'ash','lua','uci','ubus','curl','openssl','sha256sum','stat','fsync','flock','ip','ip6tables','opkg','mkdir','mv','rm','sleep','cat'}
 FRAMEWORK={'/etc/rc.common','/lib/functions.sh','/lib/functions/procd.sh'}
@@ -96,7 +97,9 @@ def inspect_ipk(path):
     row['file']=str(path);row['SHA256']=hashlib.sha256(blob).hexdigest();return row
 
 def assess(candidates,inventory,version,compare):
-    if len(candidates)!=5 or {x['Package'] for x in candidates}!=PRODUCTS|COMPONENTS:raise ValueError('Require exactly three native IPKs and two components')
+    supplied={x['Package'] for x in candidates}
+    expected=PRODUCTS|COMPONENTS|(supplied&{ATOMIC_COMPONENT})
+    if len(candidates)!=len(expected) or supplied!=expected:raise ValueError('Require three native IPKs and supported components')
     local={x['Package']:x for x in candidates};installed=inventory['installed'];issues=[];edges=[];selected={};seen=set()
     def issue(code,detail):issues.append({'code':code,'detail':detail})
     for name,row in local.items():
@@ -108,7 +111,7 @@ def assess(candidates,inventory,version,compare):
         if inventory['files'].get(path)!='present':issue('required-framework-missing',path)
     def aliases(row):return [dependency(x) for x in split(row.get('Provides',''))]
     def available(row):return installed_status(row)
-    pending=[('root',name) for name in sorted(PRODUCTS|COMPONENTS)]
+    pending=[('root',name) for name in sorted(expected)]
     while pending:
         parent,expression=pending.pop(0);name,op,wanted=dependency(expression)
         row=local.get(name);origin='local-product-or-component';virtual_version=None
@@ -145,10 +148,11 @@ def assess(candidates,inventory,version,compare):
     return {'schema':1,'scope':'offline-installed-provider-triage-only','source_version':version,'candidate_packages':candidates,'selected_providers':selected,'edges':edges,'issues':issues,'declared_provider_set_closed':not issues,'automatic_additional_packages':[],'system_packages_to_replace':[],'kernel_modules_to_install':[],'opkg_mutation_attempted':False,'deployable':False,'target_verified':False,'release_authorized':False,'progress_recalculated':False,'boundary':'A metadata plan is not an opkg dry-run, migration authorization or ABI/function/resource acceptance. Installed providers are reused; no SDK closure is imported.'}
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--packages',type=Path,required=True);p.add_argument('--nginx',type=Path,required=True);p.add_argument('--wol',type=Path,required=True);p.add_argument('--inventory',type=Path,required=True);p.add_argument('--opkg',type=Path,required=True);p.add_argument('--version',required=True);a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--packages',type=Path,required=True);p.add_argument('--nginx',type=Path,required=True);p.add_argument('--wol',type=Path,required=True);p.add_argument('--atomic',type=Path);p.add_argument('--inventory',type=Path,required=True);p.add_argument('--opkg',type=Path,required=True);p.add_argument('--version',required=True);a=p.parse_args()
     if not re.fullmatch(r'\d+\.\d+\.\d+-r\d+',a.version):p.error('Expected source version')
-    paths=sorted(a.packages.glob('*.ipk'))+[a.nginx,a.wol]
-    if len(paths)!=5:raise ValueError('Require three root package IPKs')
+    roots=sorted(a.packages.glob('*.ipk'))
+    if len(roots)!=3:raise ValueError('Require three root package IPKs')
+    paths=roots+[a.nginx,a.wol]+([a.atomic] if a.atomic else [])
     with a.inventory.open('rb') as f:raw=f.read(LIMIT+1)
     if len(raw)>LIMIT:raise ValueError('Oversized inventory')
     inventory=load_inventory(raw.decode('utf-8-sig'));candidates=[inspect_ipk(x) for x in paths];checks={}

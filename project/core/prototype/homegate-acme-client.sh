@@ -21,6 +21,7 @@ if [ "$HG_CA" = zerossl ];then
  HG_EAB=${HG_EAB% *}
  [ "$HG_EAB_PROFILE" = original ] || HG_ACCOUNT_HOME=$HG_ACCOUNT_HOME-$HG_EAB_PROFILE
 fi
+hg_import_clear "${HG_ACCOUNT_HOME##*/}" || exit 4
 for HG_PARENT in /etc/homegate/acme/accounts "$HG_ACCOUNT_HOME";do
  if ! hg_exists "$HG_PARENT";then mkdir "$HG_PARENT" && fsync "$HG_PARENT" "${HG_PARENT%/*}" || exit 1;fi
  hg_dir "$HG_PARENT" || exit 1

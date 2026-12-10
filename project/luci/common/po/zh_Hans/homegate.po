@@ -1909,6 +1909,27 @@ msgstr "版本待核实"
 msgid "Software Packages"
 msgstr "软件包管理"
 
+msgid "The HomeGate packages have different versions."
+msgstr "HomeGate 的软件包版本不一致。"
+
+msgid "At least one HomeGate package is missing or its version could not be read."
+msgstr "至少一个 HomeGate 软件包缺失或无法读取版本。"
+
+msgid "Review package upgrade recovery"
+msgstr "查看软件包升级恢复指引"
+
+msgid "Package upgrade recovery"
+msgstr "软件包升级恢复"
+
+msgid "Target version"
+msgstr "目标版本"
+
+msgid "Review the maintenance log and keep the upgrade checkpoint. Resume with the same verified three-package archive and follow its migration instructions."
+msgstr "先查看维护日志，并保留升级检查点。使用同一份已校验的三包归档，按随包迁移说明继续。"
+
+msgid "If a package upgrade was interrupted, check the maintenance log and keep the original update archive and checkpoint."
+msgstr "如果软件包升级曾中断，请查看维护日志，并保留原升级归档和检查点。"
+
 msgid "Export omits credentials and upstream URLs. Restore them before enabling services."
 msgstr "导出省略凭据和上游地址，恢复后请先补充这些信息再启用服务。"
 

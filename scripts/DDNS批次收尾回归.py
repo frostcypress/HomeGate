@@ -89,6 +89,28 @@ class Ali(ResultsMixin,AliBase):pass
 class DNP(ResultsMixin,DNPBase):pass
 
 class Boundaries(CF):
+    def test_early_wan_batch_checks_all_rules_before_forgetting_closed_index(self):
+        self.batch_call()
+        old_history=self.history.read_bytes()
+        old_jobs=[row['job'] for row in self.record()['rows']]
+        old_sample=self.netlog.read_bytes()
+        calls=len(self.calls)
+        pending=self.state_dir/'.ddns_b.next'
+        pending.touch(mode=0o600)
+        wan=['sync','--confirm-network-change']
+        out=self.batch_call(4,wan)
+        self.assertEqual([row['status'] for row in out['rules']],['waiting','blocked'])
+        self.assertFalse(out['sampled'])
+        self.assertEqual((self.history.read_bytes(),self.netlog.read_bytes(),len(self.calls)),(old_history,old_sample,calls))
+        pending.unlink()
+        self.settings['addresses']=self.settings['addresses'].replace('2001:db8::2','2001:db8::42')
+        self.control.write_text(json.dumps(self.settings))
+        out=self.batch_call(0,wan)
+        self.assertEqual([row['status'] for row in out['rules']],['updated','updated'])
+        self.assertEqual([row['closeout'] for row in out['rules']],['retired','retired'])
+        self.assertTrue(set(old_jobs).isdisjoint(row['job'] for row in self.record()['rows']))
+        self.assertEqual(len(self.mutations()),4)
+
     def test_pending_publication_recovers_without_cloud_write(self):
         self.pending();self.assertTrue(self.history_next.exists());self.assertTrue(self.archive.exists());self.assertFalse(self.history.exists());self.results_call('recover');self.assertEqual(self.record()['rows'][0]['state'],'closed');self.assertFalse(self.archive.exists());self.assertEqual(len(self.mutations()),1);self.cli('writer-check');self.results_call('recover')
     def test_partial_retirement_recovers_original_pending_row(self):

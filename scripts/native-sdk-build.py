@@ -7,7 +7,7 @@ acceptance or a release path. Never install into the host or replace old SDKs.
 import argparse,hashlib,importlib.util,json,os,re,shutil,subprocess,tarfile,time
 from pathlib import Path
 from project import ROOT,identity,verify_generated
-from production_runtime import stage_sdk
+from production_runtime import COMPONENT_PACKAGES, stage_sdk
 from native_transition import prepare_kit
 from native_opkg import export_runtime_closure
 
@@ -69,7 +69,7 @@ def build(target_file,archive,feed_cache,work,output):
     for key in ['ALL','ALL_NONSHARED','ALL_KMODS']:
         settings=re.sub(r'^CONFIG_'+key+r'=y$',r'# CONFIG_'+key+' is not set',settings,flags=re.M)
         settings+='\n# CONFIG_'+key+' is not set\n'
-    selected=['homegate-core','luci-app-homegate','luci-i18n-homegate-zh-cn','homegate-nginx','homegate-wol','libopenssl','libpcre2','liblua','luci-lib-nixio','busybox']
+    selected=['homegate-core','luci-app-homegate','luci-i18n-homegate-zh-cn',*COMPONENT_PACKAGES,'libopenssl','libpcre2','liblua','luci-lib-nixio','busybox']
     settings+='\n'+''.join('CONFIG_PACKAGE_'+n+'=y\n' for n in selected)
     (sdk/'.config').write_text(settings)
     run('defconfig',['make','defconfig'],sdk)
@@ -86,7 +86,7 @@ def build(target_file,archive,feed_cache,work,output):
     if missing:raise ValueError('Pinned runtime recipes missing: '+', '.join(missing))
     # Actually compile the complete TLS component. Never substitute the earlier
     # HTTP/SSL-disabled probe or link host OpenSSL/PCRE into target objects.
-    for name in ['libopenssl','libpcre2','liblua','luci-lib-nixio','busybox','homegate-nginx','homegate-wol','homegate-core']:
+    for name in ['libopenssl','libpcre2','liblua','luci-lib-nixio','busybox',*COMPONENT_PACKAGES,'homegate-core']:
         run('compile-'+name,['make',recipes[name]+'/compile','V=s','-j2'],sdk)
     names=['homegate-core','luci-app-homegate','luci-i18n-homegate-zh-cn'];packages={}
     for name in names:

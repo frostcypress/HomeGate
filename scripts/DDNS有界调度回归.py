@@ -5,6 +5,7 @@ from pathlib import Path
 from project import ROOT
 from DDNS全批协调回归 import CF as CFBase,Ali as AliBase,DNP as DNPBase,Static as BaseStatic
 from DDNS全批协调回归 import MixedCF as MixedCFBase,MixedAli as MixedAliBase,MixedDNP as MixedDNPBase
+from DDNS批次收尾回归 import CF as CloseoutCF
 from DDNS计划回归 import fixture_uid
 PROTO=ROOT/'project/core/prototype'
 
@@ -32,6 +33,22 @@ class Static(BaseStatic):
         self.assertEqual(check(raw,d),b'none');self.assertIsNone(check(raw+b' ',d))
         for key,value in [('rule','other'),('effect','unknown'),('status','created'),('extra','SECRET_SENTINEL')]:
             bad=copy.deepcopy(d);bad['rules'][0][key]=value;self.assertIsNone(check(json.dumps(bad,separators=(',',':')).encode()+b'\n',bad))
+    def test_wan_handoff_requires_a_sampled_closed_incomplete_prefix(self):
+        row={'rule':'ddns_a','provider':'cloudflare','status':'updated','effect':'confirmed','error_kind':'','retryable':False,'retry_in':0,'closeout':'retired'}
+        doc={'api_version':1,'prototype':True,'ok':False,'phase':'ddns-batch','configuration_revision':3,'effect':'confirmed','sampled':True,'write_ready':False,'rules':[row]}
+        def check(value, closeouts=True, network=False):
+            raw=json.dumps(value,separators=(',',':')).encode()+b'\n'
+            return self.policy.batch(raw,self.table(value),b'3',b'76',self.table(['ddns_a','ddns_b']),self.codec.json,closeouts,network)
+        self.assertEqual(check(doc),b'wan_handoff_confirmed')
+        self.assertIsNone(check(doc,closeouts=False))
+        self.assertIsNone(check(doc,network=True))
+        self.assertIsNone(check({**doc,'sampled':False}))
+        self.assertIsNone(check({**doc,'rules':[{**row,'rule':'ddns_b'}]}))
+        self.assertIsNone(check({**doc,'rules':[row,{**row,'rule':'ddns_b'}]}))
+        open_row={k:v for k,v in row.items() if k!='closeout'}
+        self.assertIsNone(check({**doc,'rules':[open_row]}))
+        unknown_row={**open_row,'status':'failed','effect':'unknown','error_kind':'temporary'}
+        self.assertIsNone(check({**doc,'effect':'unknown','rules':[unknown_row]}))
     def test_interface_retry_wait_and_recovery_preserve_independent_state(self):
         state=self.lua.execute((PROTO/'ddns-state.lua').read_bytes())
         context={'rule':'ddns_b','provider':'cloudflare','revision':3,'identity':'a'*64,'generation':'b'*64,'boot':'11111111-1111-1111-1111-111111111111','interval':300}
@@ -274,6 +291,84 @@ class Continuous(CF):
         self.schedule.write_text(self.schedule.read_text().replace('ddns_schedule_continuous_enabled=false','ddns_schedule_continuous_enabled=true'))
     def start(self):
         p=subprocess.Popen([self.busybox,'ash',str(self.schedule),'serve','--confirm'],env=self.env,stdout=subprocess.PIPE,stderr=subprocess.PIPE);self.jobs.append(p);return p
+    def check_wan_event_during_precheck(self,cooling,blocked=False):
+        self.seed()
+        if cooling:
+            self.assertTrue(all(r['status']=='unchanged' for r in self.batch_call()['rules']))
+        previous_calls=len(self.calls)
+        rules=self.auth('check')['rules']
+        self.assertGreater(len(rules),1)
+        schedule=self.schedule.read_text()
+        for flag in ('ddns_schedule_events_enabled','ddns_schedule_closeout_enabled'):
+            schedule=schedule.replace(flag+'=false',flag+'=true')
+        self.schedule.write_text(schedule)
+        entered=self.base/'entered-status'; release=self.base/'release-status'; modes=self.base/'batch-modes'
+        checks=self.base/'scheduler-checks'
+        state=self.state_helper.read_text()
+        gate=f'''if [ "${{1:-}}" = status ]; then
+    printf '%s\\n' "$2" >> '{checks}'
+    if [ ! -e '{release}' ]; then
+        : > '{entered}'
+        remaining=200
+        while [ ! -e '{release}' ] && [ "$remaining" -gt 0 ]; do
+            sleep .1; remaining=$((remaining-1))
+        done
+        [ -e '{release}' ] || exit 7
+    fi
+fi
+'''
+        self.state_helper.write_text(state.replace('#!/bin/sh\n','#!/bin/sh\n'+gate,1))
+        batch=self.batch_helper.read_text().replace('ddns_batch_closeout_enabled=false','ddns_batch_closeout_enabled=true')
+        trace=f'''reads=0
+while IFS= read -r rule; do reads=$((reads+1)); done < '{checks}'
+printf '%s %s\\n' "$2" "$reads" >> '{modes}'
+'''
+        self.batch_helper.write_text(batch.replace('#!/bin/sh\n','#!/bin/sh\n'+trace,1))
+        process=self.start()
+        try:
+            deadline=time.monotonic()+15
+            while not entered.exists() and process.poll() is None and time.monotonic()<deadline:
+                time.sleep(.05)
+            self.assertTrue(entered.exists(),'Scheduler did not enter the initial state check')
+            reply=self.control_call('event',args=['event','ifup','wan_6','pppoe-wan'])
+            self.assertTrue(reply['matched']);self.assertTrue((self.schedule_dir/'wake').exists())
+            if blocked:
+                self.state_dir.mkdir(exist_ok=True,mode=0o700)
+                (self.state_dir/('.'+rules[-1]+'.next')).touch(mode=0o600)
+        finally:
+            release.touch()
+        deadline=time.monotonic()+20
+        observed=[]
+        while time.monotonic()<deadline:
+            trace=modes.read_text() if modes.exists() else ''
+            if '\n' in trace:
+                observed=trace.splitlines();break
+            if process.poll() is not None: break
+            time.sleep(.05)
+        self.assertTrue(observed,'Scheduler did not dispatch the pending event')
+        mode, reads=observed[0].split()
+        self.assertEqual((mode,int(reads)),('--confirm-network-change',1))
+        if blocked:
+            out=self.finish(process,4)
+            batch=json.loads((self.schedule_dir/'batch').read_bytes())
+            self.assertEqual(out['reason'],'blocked')
+            self.assertEqual([row['status'] for row in batch['rules']],['ready']*(len(rules)-1)+['blocked'])
+            self.assertFalse(batch['sampled'])
+            self.assertFalse(self.netlog.exists())
+            self.assertEqual(len(self.calls),previous_calls)
+            self.control_call('reap')
+            return
+        self.wait_for(process)
+        self.assertFalse((self.schedule_dir/'wake').exists());self.assertEqual(self.mutations(),[])
+        if cooling:
+            self.assertEqual(len(self.calls),previous_calls)
+        self.control_call('stop');self.finish(process);self.control_call('reap')
+    def test_pending_wan_event_during_ready_precheck_selects_first_batch(self):
+        self.check_wan_event_during_precheck(cooling=False)
+    def test_pending_wan_event_during_cooldown_exits_scheduled_precheck(self):
+        self.check_wan_event_during_precheck(cooling=True)
+    def test_pending_wan_event_checks_later_rule_fence_before_sampling(self):
+        self.check_wan_event_during_precheck(cooling=False,blocked=True)
     def test_continuous_exceeds_finite_budget_and_eight_batches(self):
         # Hold time steady while each batch completes. Auto-advancing every
         # sleep makes waiting reports transient and cannot prove an exact tick.
@@ -316,6 +411,83 @@ class Continuous(CF):
     test_continuous_confirmed_write_stops_for_receipt=ScheduleMixin.test_confirmed_mutation_stops_before_next_rule_without_closeout
     test_continuous_cooperative_stop_waits_for_admitted_batch=Boundaries.test_stop_during_provider_read_waits_for_admitted_batch
 
+class ScheduledCloseouts(Continuous,CloseoutCF):
+    def setUp(self):
+        super().setUp()
+        body=self.schedule.read_text()
+        for flag in ('ddns_schedule_events_enabled','ddns_schedule_closeout_enabled'):
+            body=body.replace(flag+'=false',flag+'=true')
+        self.schedule.write_text(body)
+
+    def run_wan_during_first_mutation(self,unknown=False):
+        entered=threading.Event()
+        release=threading.Event()
+        self.releases.append(release)
+        attempts=[]
+        old_history=self.base/'old-history'
+        batch=self.batch_helper.read_text()
+        capture=f'if [ "$2" = --confirm-network-change ]; then cp "{self.history}" "{old_history}"; fi\n'
+        self.batch_helper.write_text(batch.replace('#!/bin/sh\n','#!/bin/sh\n'+capture,1))
+
+        def hook(method,path,query,data):
+            if method=='GET':
+                return None
+            name=data.get('name')
+            if name is None:
+                name=self.db[path.rsplit('/',1)[1]]['name']
+            attempts.append((name,data['content']))
+            if len(attempts)==1:
+                entered.set()
+                release.wait(20)
+                if unknown:
+                    self.seed()
+                    return 500,{'success':False,'errors':[]}
+            return None
+
+        self.hook=hook
+        process=self.start()
+        try:
+            self.assertTrue(entered.wait(40),'First mutation did not start')
+            self.assertEqual(attempts,[('www.example.test','2001:db8::2')])
+            self.settings['addresses']=self.settings['addresses'].replace('2001:db8::2','2001:db8::42')
+            self.control.write_text(json.dumps(self.settings))
+            reply=self.control_call('event',args=['event','ifupdate','wan_6','pppoe-wan'])
+            self.assertTrue(reply['matched'])
+            self.assertTrue((self.schedule_dir/'wake').exists())
+            self.control_call('pending-wake',4,['pending-wake',str(os.getpid())])
+        finally:
+            release.set()
+
+        if unknown:
+            report=self.finish(process,4)
+            self.assertEqual((report['reason'],report['ticks'],report['last_effect']),('reconciliation_required',1,'unknown'))
+            self.assertTrue(self.journal.exists())
+            self.assertFalse(self.history.exists())
+            self.assertFalse(old_history.exists())
+            self.assertTrue((self.schedule_dir/'wake').exists())
+            self.assertEqual(attempts,[('www.example.test','2001:db8::2')])
+            self.assertEqual(self.netlog.read_text().splitlines(),['addresses','routes'])
+            return
+
+        report=self.wait_for(process,timeout=115)
+        MixedScheduleMixin.stop_waiting(self,process)
+        self.finish(process)
+        self.assertEqual((report['ticks'],report['last_effect']),(2,'confirmed'))
+        self.assertEqual(attempts,[('www.example.test','2001:db8::2'),
+                                  ('www.example.test','2001:db8::42'),
+                                  ('other.example.test','2001:db8::42')])
+        old_rows=CloseoutCF.record(self,old_history)['rows']
+        self.assertEqual([(r['rule'],r['state']) for r in old_rows],[('ddns_a','closed')])
+        self.assertEqual(self.netlog.read_text().splitlines(),['addresses','routes']*2)
+        self.assertFalse((self.schedule_dir/'wake').exists())
+        self.control_call('reap')
+
+    def test_running_regular_batch_yields_after_retiring_current_receipt(self):
+        self.run_wan_during_first_mutation()
+
+    def test_running_regular_batch_with_unknown_write_does_not_yield(self):
+        self.run_wan_during_first_mutation(unknown=True)
+
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--runtime',action='store_true')
     mode=p.add_mutually_exclusive_group();mode.add_argument('--mixed-only',action='store_true');mode.add_argument('--auto-only',action='store_true')
@@ -325,7 +497,7 @@ if __name__=='__main__':
     if (a.mixed_only or a.auto_only or a.auto_providers_only or a.auto_controls_only) and not a.runtime:
         p.error('Runtime partition requires --runtime')
     providers=[CF,Ali,DNP]
-    controls=[Boundaries,Continuous]
+    controls=[Boundaries,Continuous,ScheduledCloseouts]
     mixed=[MixedCF,MixedAli,MixedDNP,MixedBoundaries]
     if not a.runtime:classes=[Static]
     elif a.auto_providers_only:classes=providers
@@ -334,7 +506,7 @@ if __name__=='__main__':
     elif a.mixed_only:classes=mixed
     else:classes=providers+controls+mixed
     for cls in classes:
-        methods=Continuous.__dict__ if cls is Continuous else MixedBoundaries.__dict__ if cls is MixedBoundaries else MixedScheduleMixin.__dict__ if cls in mixed else Boundaries.__dict__ if cls is Boundaries else ScheduleMixin.__dict__ if a.runtime else Static.__dict__
+        methods=cls.__dict__ if cls in controls or cls is MixedBoundaries else MixedScheduleMixin.__dict__ if cls in mixed else ScheduleMixin.__dict__ if a.runtime else Static.__dict__
         suite.addTests(cls(n) for n,v in methods.items() if n.startswith('test_') and callable(v) and (not a.case or a.case==n))
     if not suite.countTestCases():p.error('No cases')
     if a.list_tests:

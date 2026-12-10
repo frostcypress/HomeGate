@@ -31,7 +31,10 @@ def setup_state(s):
     (s/'libexec/homegate-nginx').mkdir()
     (s/'libexec/homegate-nginx/nginx').write_text('#!/usr/bin/python3\nimport os,sys\na=sys.argv[1:]\nif "-g" in a:a[a.index("-g")+1]="daemon off; master_process on;"\nos.environ["LD_PRELOAD"]='+repr(str(FIXTURE/'same-credentials.so'))+'\nos.execv('+repr(str(NGINX/'nginx'))+',["nginx",*a])\n')
     (s/'libexec/homegate-nginx/nginx').chmod(0o755)
-    curl=s/'curl-fixture';raw=curl.read_text();anchor="if Path('/teststate/acme-enabled').exists():"
+    curl = s / 'curl-fixture'
+    raw = curl.read_text(encoding='utf-8')
+    # Use the start of the shared ACME dispatch, independent of its activation conditions.
+    anchor = "\nif Path('/teststate/acme-enabled').exists()"
     injected=r"""if '--url' in sys.argv and sys.argv[sys.argv.index('--url')+1] in ['https://ftp.apnic.net/stats/apnic/delegated-apnic-latest','https://ftp.ripe.net/pub/stats/apnic/delegated-apnic-latest']:
  if '--compressed' in sys.argv:sys.exit(2)
  mode=Path('/teststate/access-mode').read_text() if Path('/teststate/access-mode').exists() else 'valid'
@@ -54,7 +57,10 @@ def setup_state(s):
  except OSError:sys.exit(23)
  sys.exit(0)
 """
-    assert anchor in raw;curl.write_text(raw.replace(anchor,injected+anchor,1));curl.chmod(0o755)
+    if raw.count(anchor) != 1:
+        raise RuntimeError('Expected one ACME dispatch in the shared curl fixture')
+    curl.write_text(raw.replace(anchor, '\n' + injected.rstrip('\n') + anchor, 1), encoding='utf-8')
+    curl.chmod(0o755)
 
 
 class Proxy(web.Web):

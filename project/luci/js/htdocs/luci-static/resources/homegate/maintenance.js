@@ -38,7 +38,49 @@ html += "</div>";
 }
 html += "\n<div id=\"hg-maintenance-result\" class=\"hg-notice hg-operation-status\" role=\"status\" aria-live=\"polite\" hidden=\"hidden\"></div>\n<div class=\"hg-notice hg-notice-pending\" id=\"hg-maintenance-dirty\" style=\"display:none\">";
 html += pcdata(_("Changes are not saved yet."));
-html += "</div>\n\n<div class=\"hg-maintenance-log-card\">\n<form method=\"post\" action=\"";
+html += "</div>\n\n<div class=\"cbi-section hg-section\" id=\"hg-package-versions\">\n  <h3>";
+html += pcdata(_("Software Packages"));
+html += "</h3>\n  ";
+if (truth((get(packages,"version_state")==="mixed"))) {
+html += "\n  <p id=\"hg-package-version-mixed\" class=\"hg-notice\">";
+html += pcdata(_("The HomeGate packages have different versions."));
+html += "</p>\n  ";
+} else if (truth((get(packages,"version_state")==="incomplete"))) {
+html += "\n  <p id=\"hg-package-version-incomplete\" class=\"hg-notice\">";
+html += pcdata(_("At least one HomeGate package is missing or its version could not be read."));
+html += "</p>\n  ";
+}
+html += "\n  <div class=\"hg-status-fields\">\n    <div class=\"hg-status-row\"><div class=\"hg-status-label\">homegate-core</div><div class=\"hg-status-value\" id=\"hg-package-core-version\">";
+html += String(pcdata(orValue(get(packages,"core"),()=>("-"))));
+html += "</div></div>\n    <div class=\"hg-status-row\"><div class=\"hg-status-label\">luci-app-homegate</div><div class=\"hg-status-value\" id=\"hg-package-luci-version\">";
+html += String(pcdata(orValue(get(packages,"luci"),()=>("-"))));
+html += "</div></div>\n    <div class=\"hg-status-row\"><div class=\"hg-status-label\">luci-i18n-homegate-zh-cn</div><div class=\"hg-status-value\" id=\"hg-package-i18n-version\">";
+html += String(pcdata(orValue(get(packages,"i18n"),()=>("-"))));
+html += "</div></div>\n  </div>\n  ";
+if (truth(andValue(package_upgrade,()=>((get(package_upgrade,"state")==="recovery"))))) {
+html += "\n  <div class=\"hg-notice\" id=\"hg-package-recovery\">\n    <h4>";
+html += pcdata(_("Package upgrade recovery"));
+html += "</h4>\n    ";
+if (truth(get(package_upgrade,"target"))) {
+html += "<p>";
+html += pcdata(_("Target version"));
+html += " ";
+html += String(pcdata(get(package_upgrade,"target")));
+html += "</p>";
+}
+html += "\n    <p>";
+html += pcdata(_("Review the maintenance log and keep the upgrade checkpoint. Resume with the same verified three-package archive and follow its migration instructions."));
+html += "</p>\n    <p><a href=\"#hg-maintenance-log\">";
+html += pcdata(_("Runtime Logs"));
+html += "</a></p>\n  </div>\n  ";
+} else if (truth(orValue((get(packages,"version_state")==="mixed"),()=>((get(packages,"version_state")==="incomplete"))))) {
+html += "\n  <p id=\"hg-package-recovery-guidance\">";
+html += pcdata(_("If a package upgrade was interrupted, check the maintenance log and keep the original update archive and checkpoint."));
+html += " <a href=\"#hg-maintenance-log\">";
+html += pcdata(_("Runtime Logs"));
+html += "</a></p>\n  ";
+}
+html += "\n</div>\n\n<div class=\"hg-maintenance-log-card\">\n<form method=\"post\" action=\"";
 html += String(url("admin/services/homegate/maintenance_apply"));
 html += "\" id=\"homegate-maintenance-form\">\n<input type=\"hidden\" name=\"mode\" value=\"apply\" />\n<input type=\"hidden\" name=\"token\" value=\"";
 html += String(pcdata(token));
